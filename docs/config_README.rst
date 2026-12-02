@@ -608,6 +608,8 @@ The choices are (see `Cao et al. (2025) <https://ui.adsabs.harvard.edu/abs/2024a
 
 - ``Cholesky`` : This does a Cholesky decomposition of **A**, and is much faster if only a few values of kappa are needed (or if one can interpolate between them, see `Cao et al. 2025 <https://ui.adsabs.harvard.edu/abs/2024arXiv241005442C/abstract>`_ §3.1).
 
+- ``GPUCholesky`` : Explicit opt-in to NVIDIA CUDA Cholesky (install the ``gpu`` extra). It uses the same ``KAPPAC`` settings. An unavailable GPU is an error, not a switch to CPU Cholesky.
+
 - ``Iterative`` : This does a conjugate-gradient solution of the linear system rather than a decomposition of **A**. It has intermediate speed.
 
 - ``Empirical`` : This is a fast approximation that does not actually solve the linear system. It does not reach PyIMCOM's potential for accuracy, but since it is fast it can be useful for testing whether your interfaces to PyIMCOM are working.

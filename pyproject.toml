@@ -2,7 +2,7 @@
 [project]
 name = "pyimcom"
 license = {file = "LICENSE"}
-readme = "README.md"
+readme = "README.rst"
 authors = [
     { name = "Kaili Cao", email = "cao.1191@osu.edu" },
     { name = "Christopher Hirata", email = "hirata.10@osu.edu" },
@@ -35,6 +35,7 @@ dependencies = { file = "requirements.txt" }
 # On a mac, install optional dependencies with `pip install '.[dev]'` (include the single quotes)
 [tool.setuptools.dynamic.optional-dependencies]
 dev = { file = "requirements-dev.txt" }
+gpu = { file = "requirements-gpu.txt" }
 
 [build-system]
 requires = [

@@ -917,7 +917,7 @@ class PSFGrp:
         psf_orig[0] = PSFGrp._get_outpsf(cfg.outpsf, cfg.sigmatarget, cfg.use_filter)
 
         if self.n_psf > 1:
-            for j_out in range(1, self.n_out):
+            for j_out in range(1, self.n_psf):
                 psf_orig[j_out] = PSFGrp._get_outpsf(
                     cfg.outpsf_extra[j_out - 1], cfg.sigmatarget_extra[j_out - 1], cfg.use_filter
                 )

@@ -1004,6 +1004,8 @@ class Config:
             "\n"
             '# "Cholesky": kernel using Cholesky decomposition'
             "\n"
+            '# "GPUCholesky": optional NVIDIA CUDA backend for Cholesky'
+            "\n"
             '# "Iterative": kernel using iterative method'
             "\n"
             '# "Empirical": kernel using empirical method',
@@ -1014,7 +1016,7 @@ class Config:
             "\n"
             "self.linear_algebra = LAKERNEL if LAKERNEL else 'Cholesky'"
             "\n"
-            "assert self.linear_algebra in ['Eigen', 'Cholesky', 'Iterative', 'Empirical'], "
+            "assert self.linear_algebra in ['Eigen', 'Cholesky', 'GPUCholesky', 'Iterative', 'Empirical'], "
             "'unrecognized kernel'"
         )
 

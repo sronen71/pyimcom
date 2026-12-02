@@ -41,7 +41,7 @@ import pyimcom  # noqa: F401
 
 from .config import Config, Timer, format_axis, format_axis_pars
 from .config import Settings as Stn
-from .lakernel import CholKernel, EigenKernel, EmpirKernel, IterKernel
+from .lakernel import CholKernel, EigenKernel, EmpirKernel, GPUCholKernel, IterKernel
 from .layer import Mask, check_if_idsca_exists, get_all_data
 from .psfutil import PSFGrp, PSFInterpolator, PSFOvl, SysMatA, SysMatB
 from .utils.piffutils import PiffPSFModel
@@ -844,11 +844,14 @@ class OutStamp:
     LAKERNEL = {
         "Eigen": EigenKernel,
         "Cholesky": CholKernel,
+        "GPUCholesky": GPUCholKernel,
         "Iterative": IterKernel,
         "Empirical": EmpirKernel,
     }
 
-    def __init__(self, blk: "Block", j_st: int, i_st: int, visualize: bool = False) -> None:
+    def __init__(
+        self, blk: "Block", j_st: int, i_st: int, visualize: bool = False, *, _geometry_only=False
+    ) -> None:
         self.blk = blk
         self.j_st = j_st
         self.i_st = i_st
@@ -863,7 +866,7 @@ class OutStamp:
             self.no_qlt_ctrl = blk.cfg.no_qlt_ctrl
 
         # count references to PSF overlaps and system submatrices
-        if not self.no_qlt_ctrl:
+        if not self.no_qlt_ctrl and not _geometry_only:
             for ji_st_in in self.ji_st_in_s:
                 blk.sysmata.get_iisubmat(ji_st_in, ji_st_in, sim_mode=True, visualize=visualize)
                 blk.sysmatb.get_iosubmat(ji_st_in, (j_st, i_st), sim_mode=True, visualize=visualize)
@@ -886,9 +889,9 @@ class OutStamp:
             self.left - fade_kernel : self.right + fade_kernel + 1,
         ]
 
-        self._process_input_stamps(visualize=visualize)
+        self._process_input_stamps(visualize=visualize, _geometry_only=_geometry_only)
 
-    def _process_input_stamps(self, visualize: bool = False) -> None:
+    def _process_input_stamps(self, visualize: bool = False, *, _geometry_only=False) -> None:
         """
         Fetch and process input postage stamps.
 
@@ -940,6 +943,8 @@ class OutStamp:
                 self.inpix_count[idx] = self.selections[idx].shape[0]
 
         self.inpix_cumsum = np.cumsum([0] + list(self.inpix_count), dtype=np.uint32)
+        if _geometry_only:
+            return
 
         if visualize:
             with mpl.rc_context(format_axis_pars):
@@ -1082,9 +1087,9 @@ class OutStamp:
         )  # dtype=np.float64
 
         for idx, ji_st_in in zip(range(9), self.ji_st_in_s, strict=False):
-            self.mhalfb[
-                :, :, self.inpix_cumsum[idx] : self.inpix_cumsum[idx + 1]
-            ] = self.blk.sysmatb.get_iosubmat(ji_st_in, (self.j_st, self.i_st), visualize=visualize)
+            self.mhalfb[:, :, self.inpix_cumsum[idx] : self.inpix_cumsum[idx + 1]] = (
+                self.blk.sysmatb.get_iosubmat(ji_st_in, (self.j_st, self.i_st), visualize=visualize)
+            )
 
         # and C
         self.outovlc = self.blk.outpsfovl.outovlc
@@ -1598,6 +1603,10 @@ class Block:
         self.timer = Timer()
         cfg()
         self.cfg = cfg
+        if cfg.linear_algebra == "GPUCholesky":
+            from ._gpu.driver import require_cuda
+
+            require_cuda()
         if cfg is None:
             self.cfg = Config()  # use the default config
 
@@ -1894,16 +1903,23 @@ class Block:
         print()
 
         self._handle_postage_pad()
-        for inimage in self.inimages:
+
+        def prepare(inimage):
             if not inimage.exists_:
                 inimage.is_relevant = False
-                continue
+                return
             inimage.partition_pixels(visualize=visualize)
-            # visualize = False  # For now, visualize at most one partitioning process.
-            if not inimage.is_relevant:
-                continue
-            inimage.extract_layers()
-            print()
+            if inimage.is_relevant:
+                inimage.extract_layers()
+                print()
+
+        if self.cfg.linear_algebra == "GPUCholesky" and not visualize:
+            from ._gpu.driver import prepare_inputs
+
+            prepare_inputs(self, prepare)
+        else:
+            for inimage in self.inimages:
+                prepare(inimage)
         del self.pmask
 
         # remove irrelevant input images
@@ -1978,25 +1994,7 @@ class Block:
             outst = self.outstamps[j_st][i_st]
             outst(visualize=visualize)
 
-            bottom = (j_st - 1) * self.cfg.n2
-            top = j_st * self.cfg.n2 + self.cfg.fade_kernel * 2
-            left = (i_st - 1) * self.cfg.n2
-            right = i_st * self.cfg.n2 + self.cfg.fade_kernel * 2
-
-            self.out_map[:, :, bottom:top, left:right] += outst.outimage
-            self.T_weightmap[:, :, j_st - 1, i_st - 1] = outst.Tsum_stamp  # weight computations
-
-            outmaps = self.cfg.outmaps  # shortcut
-            if "U" in outmaps:
-                self.UC_map[:, bottom:top, left:right] += outst.UC  # fidelity map
-            if "S" in outmaps:
-                self.Sigma_map[:, bottom:top, left:right] += outst.Sigma  # noise map
-            if "K" in outmaps:
-                self.kappa_map[:, bottom:top, left:right] += outst.kappa  # kappa map
-            if "T" in outmaps:
-                self.Tsum_map[:, bottom:top, left:right] += outst.Tsum_inpix  # total weight
-            if "N" in outmaps:
-                self.Neff_map[:, bottom:top, left:right] += outst.Neff  # effective coverage
+            self._accumulate_outstamp(outst)
 
             outst.clear()
             self.outstamps[j_st][i_st] = None
@@ -2004,6 +2002,29 @@ class Block:
             inst = self.instamps[j_st - 1][i_st - 1]
             inst.clear()
             self.instamps[j_st - 1][i_st - 1] = None
+
+    def _accumulate_outstamp(self, outst):
+        """Blend completed CPU or GPU products into the stock host maps."""
+        j_st, i_st = outst.j_st, outst.i_st
+        bottom = (j_st - 1) * self.cfg.n2
+        top = j_st * self.cfg.n2 + self.cfg.fade_kernel * 2
+        left = (i_st - 1) * self.cfg.n2
+        right = i_st * self.cfg.n2 + self.cfg.fade_kernel * 2
+
+        self.out_map[:, :, bottom:top, left:right] += outst.outimage
+        self.T_weightmap[:, :, j_st - 1, i_st - 1] = outst.Tsum_stamp  # weight computations
+
+        outmaps = self.cfg.outmaps  # shortcut
+        if "U" in outmaps:
+            self.UC_map[:, bottom:top, left:right] += outst.UC  # fidelity map
+        if "S" in outmaps:
+            self.Sigma_map[:, bottom:top, left:right] += outst.Sigma  # noise map
+        if "K" in outmaps:
+            self.kappa_map[:, bottom:top, left:right] += outst.kappa  # kappa map
+        if "T" in outmaps:
+            self.Tsum_map[:, bottom:top, left:right] += outst.Tsum_inpix  # total weight
+        if "N" in outmaps:
+            self.Neff_map[:, bottom:top, left:right] += outst.Neff  # effective coverage
 
     def coadd_output_stamps(self, sim_mode: bool = False, visualize: bool = False) -> None:
         """
@@ -2022,6 +2043,16 @@ class Block:
         None
 
         """
+
+        fused_gpu = False
+        if self.cfg.linear_algebra == "GPUCholesky":
+            from ._gpu.driver import uses_fused_pipeline
+
+            fused_gpu = uses_fused_pipeline(self, visualize)
+            if fused_gpu and sim_mode:
+                return
+            if not fused_gpu and not sim_mode and not hasattr(self, "outstamps"):
+                self.coadd_output_stamps(sim_mode=True, visualize=visualize)
 
         if sim_mode:  # count references to PSF overlaps and system submatrices
             self.sysmata = SysMatA(self)
@@ -2058,6 +2089,19 @@ class Block:
             raise ValueError(
                 f"Size must be even: y={self.j_st_min}..{self.j_st_max}, x={self.i_st_min}..{self.i_st_max}"
             )
+        if fused_gpu:
+            from itertools import islice
+
+            from ._gpu.driver import run_block
+
+            keys = (
+                (j + dj, i + di)
+                for j in range(self.j_st_min, self.j_st_max + 1, 2)
+                for i in range(self.i_st_min, self.i_st_max + 1, 2)
+                for dj, di in product(range(2), repeat=2)
+            )
+            run_block(self, islice(keys, self.nrun), self._accumulate_outstamp)
+            return
         for j_st in range(self.j_st_min, self.j_st_max + 1, 2):
             for i_st in range(self.i_st_min, self.i_st_max + 1, 2):
                 for dj, di in product(range(2), range(2)):
@@ -2344,10 +2388,11 @@ class Block:
 
         del self.obsdata, self.obslist, self.outwcs
         del self.outpsfgrp, self.outpsfovl
-        self.sysmata.clear()
-        del self.sysmata
-        self.sysmatb.clear()
-        del self.sysmatb
+        if hasattr(self, "sysmata"):
+            self.sysmata.clear()
+            del self.sysmata
+            self.sysmatb.clear()
+            del self.sysmatb
         del self.out_map, self.T_weightmap
 
         outmaps = self.cfg.outmaps  # shortcut
