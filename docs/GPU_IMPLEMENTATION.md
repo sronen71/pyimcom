@@ -88,7 +88,7 @@ It is not a claim that every weight, diagnostic, or discrete penalty decision
 matches stock PyImcom. Diagnostic maps are produced and compared separately.
 Some did not meet the much tighter diagnostic tolerances in both survey tests.
 
-The matched patch runs used an RTX 5070 Ti, four allowed CPU cores, one CPU
+The matched patch runs used automatic FFT sizing, an RTX 5070 Ti, four allowed CPU cores, one CPU
 BLAS thread, and `KAPPAC = [1e-5, 1e-4, 1e-3]`. Timing ran from decoded FITS
 inputs in host RAM to coadds and diagnostic maps in host RAM, including
 PSF reprojection. FITS I/O, validation, and blind synthetic warm-up were
@@ -99,8 +99,8 @@ reference.
 
 | Matched patch | Stock Cholesky | CUDA Cholesky | Speedup |
 |---|---:|---:|---:|
-| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 3.21 s | 106.3× |
-| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 104.25 s | 113.2× |
+| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 3.31 s | 103.2× |
+| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 104.89 s | 112.5× |
 
 Both resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
 patch and separately in every represented detector-edge band. These are
