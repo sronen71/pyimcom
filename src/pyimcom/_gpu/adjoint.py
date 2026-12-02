@@ -114,7 +114,7 @@ def solve_adjoint_products(
     data32 = data.astype(cp.float32, order="F")
     targets = cp.asfortranarray(targets, dtype=cp.float64)
     n, m = targets.shape
-    wide32 = targets.astype(cp.float32, order="F")
+    target_rhs32 = targets.astype(cp.float32, order="F")
     penalties = kappac * c
     idx = cp.arange(n)
     diagonal = overlap[idx, idx]
@@ -130,19 +130,21 @@ def solve_adjoint_products(
 
     factors = []
     try:
-        joint = cp.empty((n, m * len(penalties)), dtype=cp.float64, order="F")
+        # One wide buffer holds the initial weights for all regularization
+        # shifts. Form their first residuals with a single product by A.
+        joint_weights = cp.empty((n, m * len(penalties)), dtype=cp.float64, order="F")
         for i, penalty in enumerate(penalties):
             overlap[idx, idx] = diagonal + penalty
             pre = solver._make_preconditioner(overlap)
             factors.append(pre)
-            joint[:, i * m : (i + 1) * m] = pre(wide32.copy(order="F"))
-        all_residuals = cp.empty_like(joint, order="F")
+            joint_weights[:, i * m : (i + 1) * m] = pre(target_rhs32.copy(order="F"))
+        joint_residuals = cp.empty_like(joint_weights, order="F")
         joint_rhs_kernel(cp)(
             targets.ravel(order="F"),
-            joint.ravel(order="F"),
+            joint_weights.ravel(order="F"),
             cp.asarray(penalties),
             np.int64(targets.size),
-            all_residuals.ravel(order="F"),
+            joint_residuals.ravel(order="F"),
         )
         overlap[idx, idx] = diagonal
         if solver._set_early_bits(handle, 39):
@@ -152,23 +154,31 @@ def solve_adjoint_products(
             0,
             0,
             n,
-            joint.shape[1],
+            joint_weights.shape[1],
             n,
             minus,
             overlap.data.ptr,
             n,
-            joint.data.ptr,
+            joint_weights.data.ptr,
             n,
             one,
-            all_residuals.data.ptr,
+            joint_residuals.data.ptr,
             n,
         )
-        del wide32
+        del target_rhs32
 
-        d, var, projected, errors, decay = [], [], [], [], []
+        # Use each stationary energy and residual update to build the small
+        # covariance tables without a Gram product of all the wide weights.
+        energy_terms, variance_terms, projected_products, projected_updates, contraction_rates = (
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
         for i, (penalty, pre) in enumerate(zip(penalties, factors, strict=True)):
-            w = joint[:, i * m : (i + 1) * m]
-            r = all_residuals[:, i * m : (i + 1) * m]
+            w = joint_weights[:, i * m : (i + 1) * m]
+            r = joint_residuals[:, i * m : (i + 1) * m]
             update = pre(r.astype(cp.float32, order="F"))
             product = cp.empty_like(update, order="F")
             blas.setStream(single, stream)
@@ -192,9 +202,9 @@ def solve_adjoint_products(
             stationarity_kernel(cp)(
                 (m,), (256,), (w, targets, r, update, product, stats, np.int32(n), np.float32(penalty))
             )
-            d.append(stats[:, 0])
+            energy_terms.append(stats[:, 0])
             rho = cp.sqrt(stats[:, 2].sum() / cp.maximum(1e-60, stats[:, 1].sum()))
-            decay.append(rho)
+            contraction_rates.append(rho)
             if i == 0:
                 tail = pre(r.astype(cp.float32, order="F"))
             else:
@@ -202,13 +212,13 @@ def solve_adjoint_products(
                 theta = stats[:, 4] / cp.where(stats[:, 3] > 0, stats[:, 3], 1.0)
                 theta = cp.clip(theta, -0.25, 0.25)
                 tail = cp.asfortranarray(update * (theta / (1.0 - theta)).astype(cp.float32))
-            var.append(cp.sum(w * w, axis=0) + 2 * cp.sum(w * tail, axis=0))
+            variance_terms.append(cp.sum(w * w, axis=0) + 2 * cp.sum(w * tail, axis=0))
             change = tail.T.astype(cp.float64) @ data
-            projected.append(w.T @ data + change)
-            errors.append(change)
-        del joint, all_residuals, base, w, r, update, product, tail
+            projected_products.append(w.T @ data + change)
+            projected_updates.append(change)
+        del joint_weights, joint_residuals, base, w, r, update, product, tail
 
-        (energy, variance) = (a.T for a in cp.stack((cp.stack(d), cp.stack(var))).get())
+        (energy, variance) = (a.T for a in cp.stack((cp.stack(energy_terms), cp.stack(variance_terms))).get())
         covariance = divided_covariance(energy, variance, penalties)
         if not np.all(np.isfinite(covariance)) or np.any(covariance < 0.0) or np.any(variance <= 0.0):
             raise AdjointUnavailable("invalid estimated covariance")
@@ -230,17 +240,24 @@ def solve_adjoint_products(
         def image_part(x, a):
             return x[:, n_masses:] * a[:, None]
 
-        total = sum(image_part(x, a) for x, a in zip(projected, coeff, strict=True))
+        total = sum(image_part(x, a) for x, a in zip(projected_products, coeff, strict=True))
         norms = cp.maximum(cp.linalg.norm(total, axis=0), 1e-20)
         changes = (
-            cp.stack([cp.linalg.norm(image_part(x, a), axis=0) for x, a in zip(errors, coeff, strict=True)])
+            cp.stack(
+                [
+                    cp.linalg.norm(image_part(x, a), axis=0)
+                    for x, a in zip(projected_updates, coeff, strict=True)
+                ]
+            )
             / norms
         )
-        contraction = cp.stack(decay)
+        contraction = cp.stack(contraction_rates)
         changes *= cp.minimum(1.0, 4 * contraction / cp.maximum(0.1, 1 - contraction))[:, None]
         flags = cp.concatenate((contraction[:, None], changes), axis=1).get()
         if not np.isfinite(flags).all() or np.any(flags[:, 0] >= 1.0):
             raise AdjointUnavailable("insufficient refinement contraction")
+        # Only refine nodes whose estimated remaining error can affect the
+        # actual image layers. The second solve has few right-hand sides.
         refined = tuple(map(int, np.flatnonzero(np.any(flags[:, 1:] > 3e-7, axis=1))))
         for i in refined:
             overlap[idx, idx] = diagonal + penalties[i]
@@ -251,9 +268,9 @@ def solve_adjoint_products(
                     raise AdjointUnavailable("fixed-point mantissa control unavailable")
                 r = residual(q, data, handle if bits is not None else solver._residual_handle)
                 q += pre(r.astype(cp.float32, order="F"))
-            projected[i] = targets.T @ q
+            projected_products[i] = targets.T @ q
 
-        combined = sum(x * a[:, None] for x, a in zip(projected, coeff, strict=True))
+        combined = sum(x * a[:, None] for x, a in zip(projected_products, coeff, strict=True))
         return AdjointProducts(
             combined,
             cp.asarray(leakage, dtype=cp.float32),

@@ -15,7 +15,13 @@ from .mode_cuda import (
     refinement_kernels,
     stationary_products,
 )
-from .refinement import _EARLY_MANTISSA_BITS, ImcomWeightSolver, RefinementInfo, _cublas_library
+from .refinement import (
+    _EARLY_MANTISSA_BITS,
+    TUNED_CUBLAS_VERSION,
+    ImcomWeightSolver,
+    RefinementInfo,
+    _cublas_library,
+)
 
 # The fixed-correction coadd is accepted by output checks, not a residual
 # certificate. Leave the residual-checked schedule at higher precision.
@@ -420,7 +426,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         self._factor_stats, self._result_stats = refinement_kernels(self.cp)
         self.weight_diagnostics = None
         version = self.blas.getVersion(self.cp.cuda.device.get_cublas_handle())
-        self._check_bits = 63 if version == 131001 and exactly_symmetric else 0
+        self._check_bits = 63 if version == TUNED_CUBLAS_VERSION and exactly_symmetric else 0
 
     def _cholesky(self, f, *, inverse=None):
         return _block_cholesky(self, f, inverse=inverse)

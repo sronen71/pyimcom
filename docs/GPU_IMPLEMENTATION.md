@@ -14,9 +14,11 @@ Select the backend in the ordinary PyImcom JSON configuration:
 "LAKERNEL": "GPUCholesky"
 ```
 
-The default remains `"LAKERNEL": "Cholesky"`. CPU jobs do not import CuPy or
-initialize CUDA. An explicit GPU request fails clearly if CUDA cannot initialize
-or the CUDA computation cannot finish. PyImcom does not substitute a CPU solve.
+If `LAKERNEL` is omitted, PyImcom uses `Cholesky`. The bundled
+[`default_config.json`](../configs/default_config.json) explicitly selects
+`Iterative`. CPU jobs do not import CuPy or initialize CUDA. An explicit GPU
+request fails clearly if CUDA cannot initialize or the computation cannot
+finish. PyImcom does not substitute a CPU solve.
 Use `CUDA_VISIBLE_DEVICES` to select the device, and keep `KAPPAC`, image layers,
 masks, target PSFs, and other scientific settings as usual.
 
@@ -72,6 +74,22 @@ product structure are retained. No translation-only dither assumption is made.
   The GPU applies the weights and transfers the reduced stamp products, not
   all intermediate weights. The existing PyImcom code blends the finished
   products in host RAM and writes the output.
+
+## Where to read the code
+
+The private implementation lives in [`src/pyimcom/_gpu`](../src/pyimcom/_gpu).
+
+- `driver.py` connects PyImcom's input and output stamps to the GPU pipeline.
+  It also dispatches the explicit-weight solve for configurations that use
+  stock overlap assembly.
+- `pipeline.py` owns the solve streams, ordered result delivery, and pinned
+  host transfers. `overlap_atlas.py` owns the assembly stream and the lifetime
+  of its overlap caches. The streams exchange events when the matrices are ready.
+- `projection.py` reprojects the PSFs. `overlap_host.py` and `overlap_cuda.py`
+  build the FFT correlation tables and gather the selected native overlaps.
+- `refinement.py` and `modes.py` implement the numerical solves.
+  `regularization.py` applies the stock node selection and matrix repair.
+  `adjoint.py` handles the fast multi-node application to image layers.
 
 ## Compatibility and validation
 

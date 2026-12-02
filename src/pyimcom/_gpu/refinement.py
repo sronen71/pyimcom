@@ -12,6 +12,10 @@ from functools import cache, partial
 
 import numpy as np
 
+# cuBLAS's integer version for the fixed-point path tuned in the benchmarks.
+TUNED_CUBLAS_VERSION = 131001
+
+
 # cublasMath_t value in CUDA 13.0 Update 2 and later. Older CuPy wrappers do
 # not expose the constant even when the loaded cuBLAS supports it.
 _FP64_EMULATED_FIXEDPOINT_MATH = 8

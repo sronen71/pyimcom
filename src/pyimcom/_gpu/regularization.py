@@ -190,13 +190,18 @@ def solve_single_node(solver, overlap, targets, penalty, **options):
 
 
 def solve_regularization_nodes(solver, overlap, targets, *, c, kappac, leakage_limit, noise_limit, select):
-    """Solve each node of the same overlap, then reproduce the stock reduction."""
+    """Solve each shifted system, then apply the stock reduced-basis selector.
+
+    Failed factorizations use the stock diagonal repair, based on the
+    minimum eigenvalue of the original Gram matrix. Subsequent nodes reuse
+    the eigenvalue, not a diagonal that has already been repaired.
+    """
     cp = solver.cp
     diagonal = cp.arange(len(overlap))
     original = overlap[diagonal, diagonal]
     weights, status = [], []
-    minimum = None
-    iterative = False
+    minimum_eigenvalue = None
+    minimum_is_iterative = False
     anchor = None
     penalties = kappac * c
     targets = cp.asfortranarray(targets, dtype=cp.float64)
@@ -225,36 +230,36 @@ def solve_regularization_nodes(solver, overlap, targets, *, c, kappac, leakage_l
         penalty = float(penalty)
         near_zero = -_OUTPUT_UNIT_ROUNDOFF * penalty
         w = None
-        if minimum is None or minimum + penalty >= near_zero:
+        if minimum_eigenvalue is None or minimum_eigenvalue + penalty >= near_zero:
             try:
                 w, info = solve(penalty, stop_on_failed_factor=node == 0)
             except cp.linalg.LinAlgError:
-                if minimum is None:
-                    minimum, iterative, anchor = _smallest_eigenvalue(
+                if minimum_eigenvalue is None:
+                    minimum_eigenvalue, minimum_is_iterative, anchor = _smallest_eigenvalue(
                         cp, overlap, diagonal, original, penalties[node + 1 :], penalty
                     )
                     if anchor is not None and anchor[0] not in penalties[node + 1 :]:
                         # A between-node factor is useful only to the search.
                         anchor = None
-                if minimum + penalty >= near_zero and node == 0:
+                if minimum_eigenvalue + penalty >= near_zero and node == 0:
                     # A marginal FP32 failure does not imply stock FP64 fails.
                     try:
                         w, info = solve(penalty)
                     except cp.linalg.LinAlgError:
-                        if iterative:
-                            minimum = _dense_minimum(cp, overlap)
-                            iterative = False
+                        if minimum_is_iterative:
+                            minimum_eigenvalue = _dense_minimum(cp, overlap)
+                            minimum_is_iterative = False
         if w is None:
-            repair = abs(minimum) + 1e-16
+            repair = abs(minimum_eigenvalue) + 1e-16
             try:
                 w, info = solve(penalty + repair)
             except cp.linalg.LinAlgError:
-                if not iterative:
+                if not minimum_is_iterative:
                     raise
-                minimum, iterative = _dense_minimum(cp, overlap), False
-                repair = abs(minimum) + 1e-16
+                minimum_eigenvalue, minimum_is_iterative = _dense_minimum(cp, overlap), False
+                repair = abs(minimum_eigenvalue) + 1e-16
                 w, info = solve(penalty + repair)
-            info = replace(info, diagonal_repair=repair, iterative_repair=iterative)
+            info = replace(info, diagonal_repair=repair, iterative_repair=minimum_is_iterative)
         weights.append(w)
         status.append(info)
     return _select_weights(cp, weights, targets, c, kappac, leakage_limit, noise_limit, select), tuple(status)
