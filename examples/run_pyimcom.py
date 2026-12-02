@@ -1,4 +1,9 @@
-"""PyIMCOM example."""
+"""PyIMCOM example.
+
+Run ``python examples/run_pyimcom.py CONFIG BLOCK`` from the checkout.
+For an NVIDIA GPU, install the ``gpu`` extra and set
+``"LAKERNEL": "GPUCholesky"`` in CONFIG. The command is the same on CPU.
+"""
 
 import sys
 

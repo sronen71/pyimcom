@@ -43,6 +43,13 @@ Pip
 
     pip install pyimcom
 
+Optional NVIDIA GPU backend
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+From this checkout, install with ``python -m pip install '.[gpu]'`` and set
+``"LAKERNEL": "GPUCholesky"`` in your coaddition config. CPU Cholesky
+remains the default. See the `GPU implementation guide <docs/GPU_IMPLEMENTATION.md>`_.
+
 Overview of PyIMCOM concepts
 ----------------------------
 
@@ -95,11 +102,3 @@ References
 - Simulating image coaddition with the Nancy Grace Roman Space Telescope. IV. Hyperparameter Optimization and Experimental Features. `Cao et al. ApJ, 998:304 (2026) <https://ui.adsabs.harvard.edu/abs/2026ApJ...998..304C/abstract>`_
 
 - Removing correlated noise stripes from the Nancy Grace Roman Space Telescope survey images. `Laliotis et al. PASJ, 78:810 (2026) <https://ui.adsabs.harvard.edu/abs/2026PASJ...78..810L/abstract>`_
-
-Optional NVIDIA GPU backend
----------------------------
-
-Install with ``python -m pip install '.[gpu]'`` and set
-``"LAKERNEL": "GPUCholesky"`` in the usual config. The default remains CPU
-Cholesky. See `GPU implementation <docs/GPU_IMPLEMENTATION.md>`_ for the method,
-accuracy scope, compatibility, and benchmarks.

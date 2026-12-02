@@ -97,6 +97,10 @@ and then call:
 
    python3 run_coaddition.py config $j > log-coadd.$j
 
+For NVIDIA CUDA, install ``python -m pip install '.[gpu]'`` from the checkout
+and set ``"LAKERNEL": "GPUCholesky"`` in the JSON config. The run command
+is unchanged. If CUDA cannot run, the GPU backend raises an error.
+
 You could put this in a loop in a Perl script, but on the Ohio Supercomputer Center we found it is faster to just make a job array and run a separate job for each block.
 
 The "truth catalog" for the layers that PyIMCOM draws only needs to be generated once in a given mosaic. The above script generates it with the first block.

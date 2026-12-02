@@ -630,7 +630,7 @@ The ``Empirical`` kernel takes an additional keyword that allows one to turn off
 KAPPAC: Lagrange multiplier array
 ---------------------------------
 
-This sets the grid of Lagrange multipliers for Cholesky and Iterative methods. It is a list in ascending order:
+This sets the grid of Lagrange multipliers for ``Cholesky``, ``GPUCholesky``, and ``Iterative``. It is a list in ascending order:
 
 .. code-block:: json
 
