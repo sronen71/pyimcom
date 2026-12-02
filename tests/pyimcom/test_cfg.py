@@ -4,6 +4,7 @@ import time
 
 import numpy as np
 import pytest
+
 from pyimcom.config import Config, Timer, fpaCoords
 
 
@@ -12,7 +13,8 @@ def _fpcheck(a, b, tol):
     return a > b - tol and a < b + tol
 
 
-def test_interface(tmp_path):
+@pytest.mark.parametrize("kernel", ["Cholesky", "GPUCholesky"])
+def test_interface(tmp_path, kernel):
     """
     Test for the command line interface.
 
@@ -20,6 +22,9 @@ def test_interface(tmp_path):
     ----------
     tmp_path : pathlib.Path
         Path for temporary files.
+
+    kernel : str
+        Cholesky backend selected at the prompt.
 
     Returns
     -------
@@ -118,7 +123,7 @@ def test_interface(tmp_path):
 
     # SECTION VIII
     # LAKERNEL
-    script += "Cholesky\n"
+    script += kernel + "\n"
     # KAPPAC
     script += "5e-4\n"
     # UCMIN
@@ -185,6 +190,7 @@ def test_interface(tmp_path):
     assert cfg.n2 == 36
     assert cfg.n2f == 38
     assert cfg.n_inframe == 8
+    assert cfg.linear_algebra == kernel
     assert cfg.n_out == 1
     assert cfg.nblock == 12
     assert cfg.npixpsf == 42

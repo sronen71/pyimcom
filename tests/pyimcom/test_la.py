@@ -1,11 +1,14 @@
 """A few linear algebra tests."""
 
 import numpy as np
+import pytest
+
 from pyimcom.config import Settings as Stn
 from pyimcom.lakernel import CholKernel, EigenKernel, IterKernel, _assign_subvector, _extract_subvector
 
 
-def test_incr():
+@pytest.mark.parametrize("backend", ["Cholesky", "GPUCholesky"], ids=["cpu", "gpu"])
+def test_incr(backend, request):
     """Test function for 'fixing' a matrix."""
 
     N = 6
@@ -19,9 +22,38 @@ def test_incr():
 
     A = A - 1e-3 * np.identity(N)
     AA = A + 1e-4 * np.identity(N)
+    if backend == "Cholesky":
+        L = CholKernel._cholesky_wrapper(AA, np.diag_indices(N), A)
+        w = np.linalg.eigvalsh(L @ L.T)
+        assert np.abs(w[0] - 1e-4) < 1e-7
+        return
+
+    cp = request.getfixturevalue("cuda")
+    from pyimcom._gpu.modes import PanelImcomWeightSolver
+    from pyimcom._gpu.regularization import solve_regularization_nodes, solve_single_node
+    from pyimcom.lakernel import build_reduced_T_wrap
+
     L = CholKernel._cholesky_wrapper(AA, np.diag_indices(N), A)
-    w, v = np.linalg.eigh(L @ L.T)
-    assert np.abs(w[0] - 1e-4) < 1e-7
+    a = cp.asarray(A)
+    b = cp.eye(N)
+    with PanelImcomWeightSolver() as solver:
+        inverse, info = solve_single_node(solver, a, b, 1e-4)
+        assert info.diagonal_repair == pytest.approx(1e-3)
+        np.testing.assert_allclose((L @ L.T) @ inverse.get(), np.eye(N), atol=1e-11)
+
+        # The lowest node needs a repair; the higher nodes must remain unshifted.
+        _, nodes = solve_regularization_nodes(
+            solver,
+            a,
+            b,
+            c=1.0,
+            kappac=np.array([1e-4, 2e-3, 1e-2]),
+            leakage_limit=1e-6,
+            noise_limit=0.5,
+            select=build_reduced_T_wrap,
+        )
+        assert [node.diagonal_repair for node in nodes] == pytest.approx([1e-3, 0.0, 0.0])
+        np.testing.assert_array_equal(a.get(), A)
 
 
 def test_subvec():

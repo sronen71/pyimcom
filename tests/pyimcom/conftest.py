@@ -14,15 +14,28 @@ from astropy.modeling import models
 from astropy.table import Table
 from furry_parakeet.pyimcom_croutines import gridD5512C
 from gwcs import coordinate_frames as cf
+from scipy.signal import convolve
+
 from pyimcom.coadd import Block
 from pyimcom.config import Config
 from pyimcom.psfutil import OutPSF
 from pyimcom.truthcats import gen_truthcats_from_cfg
 from pyimcom.wcsutil import _stand_alone_test
-from scipy.signal import convolve
 
 # Import the configuration format from test_pyimcom
 from .test_pyimcom import cdec, cra, degree, make_simple_wcs, myCfg_format, nside, sdec, sra
+
+
+@pytest.fixture(scope="session")
+def cuda():
+    """Return CuPy for tests that explicitly require a CUDA device."""
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            pytest.skip("no CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError:
+        pytest.skip("CUDA runtime unavailable")
+    return cp
 
 
 @pytest.fixture

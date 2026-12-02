@@ -27,8 +27,10 @@ from astropy.modeling import models
 from astropy.table import Table
 from furry_parakeet.pyimcom_croutines import gridD5512C
 from gwcs import coordinate_frames as cf
+from scipy.signal import convolve
+
 from pyimcom.analysis import Mosaic, OutImage, Suite
-from pyimcom.coadd import Block, InImage
+from pyimcom.coadd import Block, InImage, OutStamp
 from pyimcom.compress.compressutils import CompressedOutput, ReadFile
 from pyimcom.config import Config
 from pyimcom.diagnostics.layer_diagnostics import LayerReport
@@ -41,7 +43,6 @@ from pyimcom.layer_wrapper import build_all_layers, build_one_layer
 from pyimcom.psfutil import OutPSF
 from pyimcom.truthcats import gen_truthcats_from_cfg
 from pyimcom.wcsutil import _stand_alone_test
-from scipy.signal import convolve
 
 EXAMPLE_FILE = (
     "https://github.com/Roman-HLIS-Cosmology-PIT/pyimcom/wiki/test-files/compressiontest_F_02_11.fits"
@@ -790,6 +791,14 @@ def setup(tmp_path_factory):
             os.symlink(str(tmp_path) + "/temp.piff", str(tmp_path) + f"/psfalt/psf_temp_{iobs:d}.piff")
             os.remove(str(tmp_path) + f"/psfalt/psf_polyfit_{iobs:d}.fits")
 
+    # Preserve the alternate-Legendre input layers for the optional GPU replay.
+    # The Piff case below deliberately replaces one cached SCA.
+    alt_cache = tmp_path / "alt_legendre"
+    alt_cache.mkdir()
+    for cached in cachedir.glob("in_alt_*"):
+        if cached.suffix in {".fits", ".asdf"}:
+            (alt_cache / cached.name).hardlink_to(cached)
+
     # this is supposed to just remove one file, and the ancillary files
     iobs, sca = 10, 12
     os.remove(cachedir / rf"in_alt_{iobs:08d}_{sca:02d}.fits.lock")
@@ -811,6 +820,98 @@ def setup(tmp_path_factory):
                 os.remove(fname1)
 
     return tmp_path
+
+
+@pytest.fixture(scope="module")
+def gpu_coadds(cuda, setup, tmp_path_factory):
+    """Coadd the existing detector inputs on CUDA, sharing the stock input fixtures."""
+    path = tmp_path_factory.mktemp("gpu_coadds")
+    (path / "out").mkdir()
+    # These are backend-independent inputs, or outputs of other algorithms
+    # used by the original tests as comparators. Do not regenerate them.
+    (path / "cache").symlink_to(setup / "cache", target_is_directory=True)
+    for name in ("testout_F_TruthCat.fits", "testout_F_empir_00_01.fits", "testout_F_iter_00_01.fits"):
+        (path / "out" / name).symlink_to(setup / "out" / name)
+
+    runs = (
+        ("cfg.txt", range(4), None),
+        ("cfg.txt", (1,), [5e-4, 1e-3, 2e-3]),
+        ("cfg_alt.txt", (1,), None),
+        ("cfg_notophat.txt", (1,), None),
+        ("cfg_tophat.txt", (1,), None),
+        ("cfg_piff.txt", (1,), None),
+    )
+    for config_name, blocks, kappac in runs:
+        cfg = Config(setup / config_name)
+        cfg.linear_algebra = "GPUCholesky"
+        cfg.outstem = str(path / "out" / pathlib.Path(cfg.outstem).name)
+        if config_name == "cfg_alt.txt":
+            cfg.inlayercache = str(setup / "alt_legendre" / "in_alt")
+        if kappac is not None:
+            cfg.kappaC_arr = np.asarray(kappac)
+            cfg.outstem += "_multik"
+        for block in blocks:
+            x, y = divmod(block, cfg.nblock)
+            with open(f"{cfg.outstem}_{x:02d}_{y:02d}.out", "w") as log, redirect_stdout(log):
+                Block(cfg=cfg, this_sub=block)
+    return path
+
+
+@pytest.fixture(params=["cpu", "gpu"])
+def coadd_outputs(request):
+    """Run existing output assertions on each backend without duplicating input setup."""
+    fixture = "gpu_coadds" if request.param == "gpu" else "setup"
+    return request.getfixturevalue(fixture)
+
+
+def _stock_image_with_float64_sum(path, tmp_path, monkeypatch):
+    """Reapply the original Cholesky weights with a higher-precision dot product."""
+    cfg = Config(str(path), inmode="block")
+    cfg.outstem = str(tmp_path / path.stem)
+    apply = OutStamp._perform_coaddition
+
+    def apply_float64(stamp, visualize=False, save_t=False, use_trunc_sinc=True):
+        data = stamp.indata
+        apply(stamp, visualize, True, use_trunc_sinc)
+        stamp.outimage[:] = np.einsum("oaj,ij->oia", stamp.T, data, dtype=np.float64).reshape(
+            stamp.outimage.shape
+        )
+        if not save_t:
+            del stamp.T
+
+    with fits.open(path) as ref:
+        header = ref["CONFIG"].header
+        block = header["BLOCKX"] * cfg.nblock + header["BLOCKY"]
+    with monkeypatch.context() as patch:
+        patch.setattr(OutStamp, "_perform_coaddition", apply_float64)
+        Block(cfg, this_sub=block)
+    x, y = divmod(block, cfg.nblock)
+    return fits.getdata(f"{cfg.outstem}_{x:02d}_{y:02d}.fits").astype(np.float64)
+
+
+def test_gpu_saved_coadds_agree_with_stock(gpu_coadds, setup, tmp_path, monkeypatch):
+    """Check each saved image layer from the same ASDF/FITS inputs and masks."""
+    files = [path for path in (gpu_coadds / "out").glob("*.fits") if not path.is_symlink()]
+    assert len(files) == 9
+    for path in sorted(files):
+        assert Config(str(path), inmode="block").linear_algebra == "GPUCholesky"
+        reference = setup / "out" / path.name
+        actual = fits.getdata(path).astype(np.float64)
+        expected = fits.getdata(reference).astype(np.float64)
+        assert actual.shape == expected.shape
+        error = np.linalg.norm(actual - expected, axis=(-2, -1))
+        limits = 1e-6 * np.linalg.norm(expected, axis=(-2, -1))
+        cancellation = error > limits
+        if np.any(cancellation):
+            # Stock uses FP32 for the weighted sum, whereas CUDA accumulates
+            # these products in FP64. Use the same stock weights and FP64
+            # accumulation to distinguish roundoff from a coadd error.
+            reference64 = _stock_image_with_float64_sum(reference, tmp_path, monkeypatch)
+            error[cancellation] = np.linalg.norm(
+                actual[cancellation] - reference64[cancellation], axis=(-2, -1)
+            )
+            limits[cancellation] = 1e-6 * np.linalg.norm(reference64[cancellation], axis=(-2, -1))
+        assert np.all(error <= limits), f"{path.name}: errors={error}, limits={limits}"
 
 
 def test_inimageutils(setup):
@@ -888,10 +989,10 @@ def test_drawlayers(setup):
             assert np.allclose(d1[0].data, d2[0].data)
 
 
-def test_tophats(setup):
+def test_tophats(coadd_outputs):
     """Test the behavior of the tophat drawing (with & without)."""
 
-    tmp_path = setup  # get the test directory
+    tmp_path = coadd_outputs
 
     with fits.open(tmp_path / "out/testout_F_TruthCat.fits") as f_inj:
         # get the first star in the table --- in this case, it's the only one
@@ -919,10 +1020,10 @@ def test_tophats(setup):
     assert 0.9 < ratio < 1.1
 
 
-def test_altdrawlayers(setup):
+def test_altdrawlayers(coadd_outputs):
     """Examine drawlayer with alternate PSF."""
 
-    tmp_path = setup  # get the test directory
+    tmp_path = coadd_outputs
 
     with fits.open(tmp_path / "out/testout_F_TruthCat.fits") as f_inj:
         # get the first star in the table --- in this case, it's the only one
@@ -972,10 +1073,10 @@ def test_altdrawlayers(setup):
             assert 1.02 < sm < 1.2
 
 
-def test_PyIMCOM_run1(setup):
+def test_PyIMCOM_run1(coadd_outputs):
     """Examine PyIMCOM outputs."""
 
-    tmp_path = setup  # get the test directory
+    tmp_path = coadd_outputs
 
     ## Science star portion ##
 
@@ -1379,26 +1480,28 @@ def test_compress(tmp_path):
                     )
 
 
-def test_visualize(setup, monkeypatch):
+@pytest.mark.parametrize("backend", ["Empirical", "GPUCholesky"], ids=["empirical", "gpu"])
+def test_visualize(backend, request, tmp_path, monkeypatch):
     """Test function to direct visualizations to files."""
 
-    tmp_path = setup  # get the test directory
+    if backend == "GPUCholesky":
+        request.getfixturevalue("cuda")
+    inputs = request.getfixturevalue("setup")
 
     # new place to save figures, in sequence
     _counter = [0]
 
     # max 1000 files
     def save_instead_of_show(count=_counter):
-        plt.savefig(tmp_path / f"plot_output_{count[0]%1000:d}.png")
+        plt.savefig(tmp_path / f"plot_output_{count[0] % 1000:d}.png")
         count[0] += 1
 
     monkeypatch.setattr(plt, "show", save_instead_of_show)
 
-    # use the empirical kernel since it's fast
-    cfg2 = Config(tmp_path / "cfg.txt")
-    cfg2.linear_algebra = "Empirical"
+    cfg2 = Config(inputs / "cfg.txt")
+    cfg2.linear_algebra = backend
     cfg2.no_qlt_ctrl = False
-    cfg2.outstem += "_emp_alt"
+    cfg2.outstem = str(tmp_path / "visualized")
     cfg2()
 
     # this sets up the block without running it
@@ -1419,6 +1522,8 @@ def test_visualize(setup, monkeypatch):
     ct = np.array([3, 384, 16, 9], dtype=np.int32)  # target number of plots
     print(_counter[0] - np.sum(ct))
     assert _counter[0] == np.sum(ct) + 16  # added chrom
+    with fits.open(tmp_path / "visualized_00_01.fits") as f:
+        assert np.isfinite(f[0].data).all()
 
 
 class _Empty:
@@ -1458,3 +1563,21 @@ def test_masks(setup):
     mask = Mask.load_cr_mask(inimage)
     print(np.count_nonzero(mask))
     assert 0.015 < np.mean((~mask).astype(np.float32)) < 0.020
+
+
+def test_gpu_coadd_with_cosmic_ray_mask(setup, cuda, tmp_path):
+    """Compare real input preparation and coaddition with a nontrivial mask."""
+    for kernel in ("Cholesky", "GPUCholesky"):
+        cfg = Config(setup / "cfg.txt")
+        cfg.linear_algebra = kernel
+        cfg.cr_mask_rate = 0.002
+        cfg.inlayercache = None  # Apply the mask fresh, not a previously saved mask.
+        cfg.extrainput = [None, "whitenoise1"]
+        cfg.outstem = str(tmp_path / kernel)
+        Block(cfg, this_sub=1)
+
+    cpu = fits.getdata(tmp_path / "Cholesky_00_01.fits").astype(np.float64)
+    gpu = fits.getdata(tmp_path / "GPUCholesky_00_01.fits").astype(np.float64)
+    unmasked = fits.getdata(setup / "out/testout_F_00_01.fits")[0, 0]
+    assert not np.allclose(cpu[0, 0], unmasked)
+    assert np.all(np.linalg.norm(gpu - cpu, axis=(-2, -1)) <= 1e-6 * np.linalg.norm(cpu, axis=(-2, -1)))

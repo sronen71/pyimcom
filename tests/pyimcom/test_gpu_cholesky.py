@@ -40,16 +40,6 @@ def _config(backend, kappac, n_out=1):
     )
 
 
-def _cuda():
-    cp = pytest.importorskip("cupy")
-    try:
-        if cp.cuda.runtime.getDeviceCount() == 0:
-            pytest.skip("no CUDA device")
-    except cp.cuda.runtime.CUDARuntimeError:
-        pytest.skip("CUDA runtime unavailable")
-    return cp
-
-
 def test_cuda_opt_in_fails_clearly_without_cupy(monkeypatch):
     """CPU remains available without an importable CUDA backend."""
     monkeypatch.setitem(sys.modules, "cupy", None)
@@ -126,9 +116,8 @@ def _block(backend, kappac, n_out, *, empty=False):
 @pytest.mark.parametrize(
     ("kappac", "n_out"), [([0.0], 1), ([2e-4], 1), ([2e-4, 2e-3, 2e-2], 1), ([2e-4, 2e-3, 2e-2], 2)]
 )
-def test_gpu_block_images_agree_with_stock(kappac, n_out):
+def test_gpu_block_images_agree_with_stock(cuda, kappac, n_out):
     """Run both PyImcom paths with rotation, unequal overlap, two layers, and fade."""
-    _cuda()
     cpu = _block("Cholesky", kappac, n_out)
     gpu = _block("GPUCholesky", kappac, n_out)
     for actual, expected in zip(
@@ -139,9 +128,8 @@ def test_gpu_block_images_agree_with_stock(kappac, n_out):
     assert np.isfinite(gpu.Neff_map).all()
 
 
-def test_gpu_block_with_no_selected_inputs():
+def test_gpu_block_with_no_selected_inputs(cuda):
     """Empty stamps still blend zero signal and unit PSF leakage."""
-    _cuda()
     block = _block("GPUCholesky", [2e-4, 2e-3, 2e-2], 1, empty=True)
     assert np.count_nonzero(block.out_map) == 0
     assert np.count_nonzero(block.Sigma_map) == 0
