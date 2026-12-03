@@ -43,6 +43,8 @@ product structure are retained. No translation-only dither assumption is made.
 
 - **Input and PSF preparation.** Input preparation uses the stock masks and
   exposure readers with bounded workers. WCS state is private to each worker.
+  A generated cosmic-ray mask draws only its detector's portion of the
+  original random stream.
   The common overlap path projects each input PSF to the output grid as it
   is needed. It reuses the output sky grid within a projection and applies an
   equivalent composed transform for supported TAN, STG, and TAN-SIP WCS
@@ -65,7 +67,10 @@ product structure are retained. No translation-only dither assumption is made.
   original target column before using those weights. If more corrections
   are needed, they reuse the original factor. On the tuned CUDA path, large,
   weakly regularized stamps go directly to a blocked FP64 Cholesky solve to
-  avoid the cost of repeated refinement. No target modes are removed.
+  avoid the cost of repeated refinement. If the blocked factor has small
+  pivots, CUDA retries with native FP64 Cholesky. Closely spaced regularization
+  nodes use the tighter residual check for explicit weights. No target modes
+  are removed.
 - **Adjoint image application.** On stable multi-node stamps, the backend
   estimates the small mixing tables from stationary energies and the
   resolvent identity. It packs the initial weights and residuals of all nodes
@@ -129,8 +134,9 @@ reference.
 | Matched patch | Stock Cholesky | CUDA Cholesky | Speedup |
 |---|---:|---:|---:|
 | OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 11.64 s | 29.3× |
-| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 106.79 s | 110.5× |
+| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 104.20–108.57 s | 108.6–113.2× |
 
-Both resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
+The H158 range is from two CUDA runs with the same configuration. Both
+resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
 patch and separately in every represented detector-edge band. These are
 patch benchmarks, not timings of PyImcom's full FITS-to-FITS command.

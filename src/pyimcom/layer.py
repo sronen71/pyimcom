@@ -952,10 +952,14 @@ class Mask:
         """
 
         seed = 100000000 + idsca[0]
-        rng = np.random.default_rng(seed)
         pad = 10
-        g = rng.uniform(size=(18, 2 * pad + Stn.sca_nside, 2 * pad + Stn.sca_nside))[idsca[1] - 1, :, :]
-        crhits = np.where(g < pcut, 1.0, 0.0)  # hit mask
+        side = Stn.sca_nside + 2 * pad
+        # The former (18, side, side) draw was filled in detector order.
+        # A float64 uniform uses one PCG64 step, so skip the unused detectors.
+        stream = np.random.PCG64(seed)
+        stream.advance(range(18)[idsca[1] - 1] * side**2)
+        rng = np.random.Generator(stream)
+        crhits = np.where(rng.uniform(size=(side, side)) < pcut, 1.0, 0.0)
 
         # different ways of making a mask
         if hitinfo is None:

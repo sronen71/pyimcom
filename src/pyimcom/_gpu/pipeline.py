@@ -131,6 +131,10 @@ def run_gpu(
     device_id = cp.cuda.Device().id
     adaptive = len(kappac) > 1
     fast = stationary and (not adaptive or not certify)
+    nodes = np.asarray(kappac)
+    # Nearby shifts give nearly parallel weight vectors. The reduced basis
+    # can amplify errors there even after the fast node residual checks pass.
+    separated_nodes = adaptive and np.all(nodes[:-1] > 0.0) and np.all(nodes[1:] >= 2.0 * nodes[:-1])
 
     def finish_with_inputs(stamp, products, _prepared):
         # Gram and RHS allocations belong to the atlas stream. Retain them
@@ -187,7 +191,7 @@ def run_gpu(
 
     def make_solver():
         if adaptive:
-            if stationary and not certify:
+            if fast and separated_nodes:
                 # Keep a uniform FP64 residual check. The fast coadd is
                 # qualified on the final images rather than node decisions.
                 return PanelImcomWeightSolver(tolerance=1e-12, max_corrections=5, max_krylov_steps=6)
@@ -207,7 +211,7 @@ def run_gpu(
     )
     specs = {key: groups[key] for key in keys}
     version = cublas.getVersion(cp.cuda.device.get_cublas_handle())
-    if version != TUNED_CUBLAS_VERSION:
+    if version != TUNED_CUBLAS_VERSION or not separated_nodes:
         adjoint_inputs = None
     memory = cp.cuda.Device().mem_info[0]
     largest = max(

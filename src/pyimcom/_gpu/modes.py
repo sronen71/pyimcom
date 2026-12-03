@@ -646,7 +646,8 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         diagonal = cp.arange(len(matrix))
         original_diagonal = matrix[diagonal, diagonal]
         tiled = self.fast_modes and self._blocked_direct and len(matrix) >= 2 * FP64_PANEL
-        direct_first = tiled and penalty <= _SMALL_SHIFT * float(cp.max(cp.abs(original_diagonal)))
+        diagonal_scale = float(cp.max(cp.abs(original_diagonal))) if tiled else 0.0
+        direct_first = tiled and penalty <= _SMALL_SHIFT * diagonal_scale
         matrix[diagonal, diagonal] = original_diagonal + penalty
         targets = cp.asfortranarray(targets, dtype=cp.float64)
         try:
@@ -659,7 +660,13 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                     pass
             if tiled:
                 try:
-                    weights = blocked_cholesky_solve(self, matrix, targets, targets_ready=targets_ready)
+                    weights = blocked_cholesky_solve(
+                        self,
+                        matrix,
+                        targets,
+                        diagonal_scale=diagonal_scale + penalty,
+                        targets_ready=targets_ready,
+                    )
                     return weights, RefinementInfo(0, None, True)
                 except (
                     self.blas.CUBLASError,

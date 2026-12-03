@@ -32,7 +32,7 @@ from scipy.signal import convolve
 from pyimcom.analysis import Mosaic, OutImage, Suite
 from pyimcom.coadd import Block, InImage, OutStamp
 from pyimcom.compress.compressutils import CompressedOutput, ReadFile
-from pyimcom.config import Config
+from pyimcom.config import Config, Settings
 from pyimcom.diagnostics.layer_diagnostics import LayerReport
 from pyimcom.diagnostics.mosaicimage import MosaicImage
 from pyimcom.diagnostics.noise_diagnostics import NoiseReport
@@ -1563,6 +1563,20 @@ def test_masks(setup):
     mask = Mask.load_cr_mask(inimage)
     print(np.count_nonzero(mask))
     assert 0.015 < np.mean((~mask).astype(np.float32)) < 0.020
+
+
+def test_random_mask_preserves_detector_draws(monkeypatch):
+    """Generating just one detector must match its slice of the old stream."""
+    from scipy.ndimage import convolve as convolve_mask
+
+    size, pad, rate = 64, 10, 0.003
+    monkeypatch.setattr(Settings, "sca_nside", size)
+    rng = np.random.default_rng(100000013)
+    draws = rng.uniform(size=(18, size + 2 * pad, size + 2 * pad))
+    for detector, draw in enumerate(draws, start=1):
+        hits = (draw < rate).astype(float)
+        reference = convolve_mask(hits, np.ones((3, 3)), mode="constant")[pad:-pad, pad:-pad] < 0.5
+        np.testing.assert_array_equal(Mask.randmask((13, detector), rate), reference)
 
 
 def test_gpu_coadd_with_cosmic_ray_mask(setup, cuda, tmp_path):

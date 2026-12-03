@@ -209,6 +209,15 @@ def test_gpu_adjoint_checks_contributions_with_small_estimated_changes(cuda):
         assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
 
 
+def test_gpu_close_regularization_nodes_keep_image_accuracy(cuda):
+    """Nearly aligned dithers can magnify errors when the nodes are close."""
+    kappac = [5e-6, 5.5e-6, 6.5e-6]
+    options = dict(stamp_width=16, dither=0.009, target_sigma=1.05, limits=(0.0, 20.0))
+    cpu = _block("Cholesky", kappac, 1, **options).out_map[0].astype(np.float64)
+    gpu = _block("GPUCholesky", kappac, 1, **options).out_map[0].astype(np.float64)
+    assert np.all(np.linalg.norm(gpu - cpu, axis=(1, 2)) <= 1e-6 * np.linalg.norm(cpu, axis=(1, 2)))
+
+
 def test_unconverged_adjoint_layer_solve_is_rejected():
     """Check the residual of the returned iterate, including the last correction."""
     from pyimcom._gpu.adjoint import AdjointUnavailable, _checked_layer_solve
@@ -346,3 +355,44 @@ def test_gpu_fp64_blocked_solve_with_partial_panel(cuda, monkeypatch):
     assert info.used_direct
     np.testing.assert_allclose(actual.get(), expected.get(), rtol=1e-10, atol=1e-10)
     np.testing.assert_array_equal(overlap.get(), original.get())
+
+
+def test_gpu_blocked_solve_retries_small_pivots(cuda, monkeypatch):
+    """A positive factorization can have inaccurate weights for nearly redundant inputs."""
+    from scipy.linalg import cho_factor, cho_solve
+
+    from pyimcom._gpu.direct import FP64_PANEL
+    from pyimcom._gpu.modes import GaussianImcomWeightSolver
+
+    cp = cuda
+    n, width = 2 * FP64_PANEL + 14, 8
+    rng = np.random.default_rng(31)
+    basis = 0.03 * np.abs(rng.normal(size=(n, 120)))
+    overlap = basis @ basis.T
+    penalty = 2e-7 * overlap.diagonal().mean()
+    targets = basis @ np.abs(rng.normal(size=(basis.shape[1], width**2)))
+    layers = rng.normal(size=(n, 3)).astype(np.float32)
+    shifted = overlap + penalty * np.eye(n)
+    reference = (cho_solve(cho_factor(shifted, lower=True), targets).T.astype(np.float32) @ layers).astype(
+        np.float64
+    )
+    used_native = False
+    with GaussianImcomWeightSolver(width, 1.2, (width**2, width**2), fast_modes=True) as solver:
+        if not solver._blocked_direct or solver._early_handle is None:
+            pytest.skip("requires the tuned cuBLAS FP64 panel path")
+        native = solver._direct
+
+        def record_native(matrix, rhs):
+            nonlocal used_native
+            used_native = True
+            return native(matrix, rhs)
+
+        monkeypatch.setattr(solver, "_direct", record_native)
+        device_overlap = cp.asarray(overlap)
+        weights, _ = solver.solve(
+            device_overlap, cp.asarray(targets, order="F"), penalty, overwrite_overlap=True
+        )
+    actual = weights.get().astype(np.float32).astype(np.float64).T @ layers
+    assert np.all(np.linalg.norm(actual - reference, axis=0) <= 1e-6 * np.linalg.norm(reference, axis=0))
+    assert used_native
+    np.testing.assert_array_equal(device_overlap.get(), overlap)

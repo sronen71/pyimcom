@@ -5,7 +5,7 @@ import numpy as np
 FP64_PANEL = 768
 
 
-def blocked_cholesky_solve(solver, matrix, targets, *, targets_ready=None):
+def blocked_cholesky_solve(solver, matrix, targets, *, diagonal_scale, targets_ready=None):
     """Keep the narrow triangular work in FP64 and use fast GEMMs for panel updates."""
     from cupy_backends.cuda.libs import cusolver
 
@@ -31,8 +31,6 @@ def blocked_cholesky_solve(solver, matrix, targets, *, targets_ready=None):
     workspace = cp.empty(max(size, final_size), dtype=cp.float64)
     blocks = range(0, n, tile)
     status = cp.empty(len(blocks), dtype=cp.int32)
-    inverses = cp.empty((len(blocks), tile, tile), dtype=cp.float64)
-    identity = cp.eye(tile, dtype=cp.float64)
 
     for k, j in enumerate(blocks):
         t = min(n - j, tile)
@@ -46,10 +44,22 @@ def blocked_cholesky_solve(solver, matrix, targets, *, targets_ready=None):
         height = n - j - t
         if height:
             blas.dtrsm(triangular, 1, 0, 1, 0, height, t, one, panel, n, panel + p * t, n)
+
+    # A successful factor can still have tiny Schur pivots. Screen out
+    # pivots that could amplify n terms of FP64 roundoff at the Gram scale
+    # past FP32 weight precision. This is a guard, not a condition bound.
+    pivot_floor = np.sqrt(n * diagonal_scale * (np.finfo(np.float64).eps / np.finfo(np.float32).eps))
+    pivot = cp.min(factor.diagonal())
+    if bool(cp.any(status != 0) | ~(cp.isfinite(pivot) & (pivot > pivot_floor))):
+        raise cp.linalg.LinAlgError("FP64 panel factorization failed or has small pivots")
+
+    inverses = cp.empty((len(blocks), tile, tile), dtype=cp.float64)
+    identity = cp.eye(tile, dtype=cp.float64)
+    for k, j in enumerate(blocks):
+        t = min(n - j, tile)
+        panel = a + p * j * (n + 1)
         inverses[k] = identity
         blas.dtrsm(triangular, 0, 0, 0, 0, t, t, one, panel, n, inverses[k].data.ptr, tile)
-    if int(cp.max(cp.abs(status))):
-        raise cp.linalg.LinAlgError("FP64 panel factorization failed")
 
     if targets_ready is not None:
         stream.wait_event(targets_ready)
