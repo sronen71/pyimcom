@@ -148,13 +148,9 @@ __device__ IMCOM_SAMPLE_LINKAGE double sample(const SampleValue* t, int s, doubl
 }
 __device__ __forceinline__ double sample_plane(const unsigned long long* planes,int index,
                                                int s,double x,double y) {
-#ifdef IMCOM_TABLE_WINDOWS
     const unsigned long long layout=planes[2*index+1];
     return sample(reinterpret_cast<const SampleValue*>(planes[2*index]),s,x,y,
                   (unsigned int)layout,(unsigned int)(layout>>32));
-#else
-    return sample(reinterpret_cast<const SampleValue*>(planes[index]),s,x,y,s,0);
-#endif
 }
 """
     )
@@ -252,11 +248,9 @@ extern "C" __global__ void imcom_fft_finish_crop(const unsigned long long* desc,
             "imcom_fft_finish_crop",
         )
 
-    def __call__(self, planes, windows=None):
+    def __call__(self, planes, windows):
         cp, n = self.cp, self.nfft
         f, w = n // 2 + 1, self.width
-        if windows is None:
-            windows = [(0, w, 0, w)] * len(planes)
         for start in range(0, len(planes), 24):
             chunk = planes[start : start + 24]
             count = len(chunk)
@@ -630,12 +624,12 @@ class NativePairCache:
 
 
 @cache
-def overlap_stencil(routine_path, windowed=False):
+def overlap_stencil(routine_path):
     """Use the pinned PyImcom interpolation polynomial in both assemblies."""
     module = ast.parse(routine_path.read_text())
     fun = next(x for x in module.body if isinstance(x, ast.FunctionDef) and x.name == "iD5512C_getw")
     assignments = "\n".join(ast.unparse(x) + ";" for x in fun.body if isinstance(x, ast.Assign))
-    return ("#define IMCOM_TABLE_WINDOWS\n" if windowed else "") + compensated_sampler(assignments)
+    return compensated_sampler(assignments)
 
 
 GRAM_VALUE = r"""
@@ -664,9 +658,9 @@ __device__ __forceinline__ double gram_value(int i,int j,const unsigned long lon
 """
 
 
-def overlap_kernels(cp, routine_path, width, scale, *, windowed=False):
+def overlap_kernels(cp, routine_path, width, scale):
     """Build the overlap kernels with the pinned PyImcom stencil coefficients."""
-    preamble = overlap_stencil(routine_path, windowed)
+    preamble = overlap_stencil(routine_path)
     # Interpolate each off-diagonal tile only once. Its transpose is written
     # from shared memory so both stores use contiguous global memory.
     source = (

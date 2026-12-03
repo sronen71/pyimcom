@@ -121,7 +121,7 @@ class OverlapAtlas:
             self.select_weights = build_reduced_T_wrap
         routine_path = Path(ps.__file__).with_name("routine.py")
         self.gram_kernel, self.cached_gram, self.cross_kernel, pair_kernel = overlap_kernels(
-            cp, routine_path, width, self.scale, windowed=True
+            cp, routine_path, width, self.scale
         )
         self.native = NativePairCache(cp, pair_kernel, self.tiles, (rows for rows, _ in geometry), cache)
         psf_width = ps.PSFGrp.nsamp
@@ -339,11 +339,10 @@ class OverlapAtlas:
         if len(self.kappac) > 1:
             cp.cuda.get_current_stream().wait_event(ready)
             if not len(rhs):
-                values = (cp.zeros_like(rhs, dtype=cp.float32),) + tuple(
+                return (cp.zeros_like(rhs, dtype=cp.float32),) + tuple(
                     cp.empty(0, dtype=cp.float32) for _ in range(3)
                 )
-                return values, ()
-            values, info = solve_regularization_nodes(
+            values, _ = solve_regularization_nodes(
                 solver,
                 gram,
                 rhs.T,
@@ -355,7 +354,7 @@ class OverlapAtlas:
             )
             if self.profile:
                 self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
-            return values, info
+            return values
         w, info = solve_single_node(
             solver,
             gram,
@@ -375,7 +374,7 @@ class OverlapAtlas:
             (1 - (dot + self.penalty * noise) / self.c).astype(cp.float32),
             noise.astype(cp.float32),
             cp.full(len(rhs), self.penalty, dtype=cp.float32),
-        ), (info,)
+        )
 
     def synchronize(self):
         self.stream.synchronize()

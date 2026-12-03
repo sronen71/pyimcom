@@ -299,7 +299,7 @@ def run_block(block, stamp_keys, consume, *, output_columns=None, projection=Non
         return _render(taper, stamp, values, cp, columns=columns)
 
     def collect(results):
-        for stamp, (result, _info, _seconds) in zip(stamps, results, strict=True):
+        for stamp, result in zip(stamps, results, strict=True):
             consume(_finish(stamp, None) if result is None else result)
             stamp.clear()
 

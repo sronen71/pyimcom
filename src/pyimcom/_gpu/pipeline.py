@@ -5,7 +5,6 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import cache
-from time import perf_counter
 
 import numpy as np
 
@@ -105,13 +104,11 @@ def run_gpu(
 
     ``render`` runs in the solve stream and can enqueue a pinned download.
     ``finish`` runs on a host worker and waits for that download. ``collect``
-    consumes the results in stamp order, including ``(None, None, 0.)`` for
-    empty stamps.
+    consumes the results in stamp order, with ``None`` for empty stamps.
     """
-    no_pixels = (None, None, 0.0)
     if not any(selections for selections, _ in geometry):
         # No PSF projection, overlap assembly or GPU context is needed.
-        return collect(no_pixels for _ in geometry), dict(
+        return collect(None for _ in geometry), dict(
             solve_streams=0,
             projected_groups=0,
             cached_correlation_planes=0,
@@ -166,8 +163,7 @@ def run_gpu(
 
         def products(self, stamp, prepared, columns):
             with self.stream, cp.cuda.using_allocator(pool.malloc):
-                start = perf_counter()
-                weights, info = atlas.weights(prepared, solver=self.solver)
+                weights = atlas.weights(prepared, solver=self.solver)
                 e = self.stream.record() if atlas.profile else None
                 if columns is None:
                     products = render(stamp, weights, cp)
@@ -177,7 +173,7 @@ def run_gpu(
                     atlas.events.append(("apply", e, self.stream.record()))
                 if finish is not None:
                     products = host.submit(finish_with_inputs, stamp, products, prepared)
-                return products, info, perf_counter() - start
+                return products
 
         def submit(self, stamp, prepared, columns):
             return self.thread.submit(self.products, stamp, prepared, columns)
@@ -256,14 +252,11 @@ def run_gpu(
         pool_trims, pool_drains, pool_peak = 0, 0, 0
         reserve = 3 * 2**29
 
-        def complete(item):
-            products, info, seconds = item
-            if finish is not None and products is not None:
-                products = products.result()
-            return products, info, seconds
+        def complete(products):
+            return products.result() if finish is not None and products is not None else products
 
         def resolve(work):
-            return no_pixels if work is None else work.result()
+            return None if work is None else work.result()
 
         def solve():
             nonlocal pool_trims, pool_drains, pool_peak

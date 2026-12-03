@@ -155,6 +155,11 @@ def _block(backend, kappac, n_out, **options):
     return block
 
 
+def _assert_image_layers_match(actual, expected):
+    for a, b in zip(actual, expected, strict=True):
+        assert np.linalg.norm(a - b) / np.linalg.norm(b) < 1e-6
+
+
 @pytest.mark.parametrize(
     ("kappac", "n_out"), [([0.0], 1), ([2e-4], 1), ([2e-4, 2e-3, 2e-2], 1), ([2e-4, 2e-3, 2e-2], 2)]
 )
@@ -162,10 +167,7 @@ def test_gpu_block_images_agree_with_stock(cuda, kappac, n_out):
     """Run both PyImcom paths with rotation, unequal overlap, two layers, and fade."""
     cpu = _block("Cholesky", kappac, n_out)
     gpu = _block("GPUCholesky", kappac, n_out)
-    for actual, expected in zip(
-        gpu.out_map.reshape(n_out * 2, -1), cpu.out_map.reshape(n_out * 2, -1), strict=True
-    ):
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
+    _assert_image_layers_match(gpu.out_map.reshape(n_out * 2, -1), cpu.out_map.reshape(n_out * 2, -1))
     assert gpu.T_weightmap.shape == cpu.T_weightmap.shape
     assert np.isfinite(gpu.Neff_map).all()
     if n_out == 1:
@@ -185,28 +187,23 @@ def test_gpu_gaussian_weights_converge_with_nearly_aligned_exposures(cuda):
     options = dict(stamp_width=16, dither=0.005)
     cpu = _block("Cholesky", [1e-6], 1, **options)
     gpu = _block("GPUCholesky", [1e-6], 1, **options)
-    for actual, expected in zip(gpu.out_map[0], cpu.out_map[0], strict=True):
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
+    _assert_image_layers_match(gpu.out_map[0], cpu.out_map[0])
     np.testing.assert_allclose(gpu.Sigma_map, cpu.Sigma_map, rtol=1e-6, atol=1e-7)
 
 
-def test_gpu_weak_multi_node_coadd_matches_stock(cuda):
-    """Preserve image accuracy on a nearly aligned, weakly regularized scene."""
-    options = dict(stamp_width=16, dither=0.02, limits=(0.0, 1000.0))
-    kappac = [1e-6, 1e-5, 1e-4]
+@pytest.mark.parametrize(
+    ("kappac", "options"),
+    [
+        ([1e-6, 1e-5, 1e-4], dict(stamp_width=16, dither=0.02, limits=(0.0, 1000.0))),
+        ([2e-4, 2e-3, 2e-2], dict(target_sigma=1.05)),
+    ],
+    ids=["weak-nearly-aligned", "narrow-target"],
+)
+def test_gpu_multi_node_coadd_matches_stock(cuda, kappac, options):
+    """Preserve image accuracy on scenes sensitive to approximate weights."""
     cpu = _block("Cholesky", kappac, 1, **options)
     gpu = _block("GPUCholesky", kappac, 1, **options)
-    for actual, expected in zip(gpu.out_map[0], cpu.out_map[0], strict=True):
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
-
-
-def test_gpu_multi_node_coadd_with_narrow_target_matches_stock(cuda):
-    """Preserve a scene that exceeded the image tolerance with approximate weights."""
-    kappac = [2e-4, 2e-3, 2e-2]
-    cpu = _block("Cholesky", kappac, 1, target_sigma=1.05)
-    gpu = _block("GPUCholesky", kappac, 1, target_sigma=1.05)
-    for actual, expected in zip(gpu.out_map[0], cpu.out_map[0], strict=True):
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
+    _assert_image_layers_match(gpu.out_map[0], cpu.out_map[0])
 
 
 def test_gpu_close_regularization_nodes_keep_image_accuracy(cuda):
@@ -264,8 +261,7 @@ def test_gpu_fused_overlap_includes_flat_penalty(cuda, kappac):
     cpu = _block("Cholesky", kappac, 1, flat_penalty=2e-7)
     gpu = _block("GPUCholesky", kappac, 1, flat_penalty=2e-7)
     assert not np.allclose(unpenalized.out_map, cpu.out_map)
-    for actual, expected in zip(gpu.out_map[0], cpu.out_map[0], strict=True):
-        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
+    _assert_image_layers_match(gpu.out_map[0], cpu.out_map[0])
 
 
 def test_gpu_fp64_blocked_solve_with_partial_panel(cuda, monkeypatch):
