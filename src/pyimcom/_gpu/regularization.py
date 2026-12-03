@@ -5,8 +5,6 @@ from functools import cache
 
 import numpy as np
 
-from .encoded_overlap import EncodedOverlap
-
 _OUTPUT_UNIT_ROUNDOFF = np.finfo(np.float32).eps / 2
 
 
@@ -182,8 +180,6 @@ def solve_single_node(solver, overlap, targets, penalty, **options):
     try:
         return solver.solve(overlap, targets, penalty, **options)
     except solver.cp.linalg.LinAlgError:
-        if isinstance(overlap, EncodedOverlap):
-            overlap = overlap.materialize()
         repair = abs(_dense_minimum(solver.cp, overlap)) + 1e-16
         weights, info = solver.solve(overlap, targets, penalty + repair)
         return weights, replace(info, diagonal_repair=repair)

@@ -4,7 +4,6 @@ from functools import cache
 
 import numpy as np
 
-from .encoded_overlap import EncodedOverlap
 from .fixed_point_cuda import BALANCED_RADIX256
 
 _REFLECTION_TRANSFORM = r"""
@@ -215,7 +214,7 @@ extern "C" __global__ void factor_and_stats(const double* a, int n, float* f, do
         + r"""
 extern "C" __global__ void result_stats(const double* r, const double* b, const double* w,
     const double* matrix, const int* info, double* norms, double* noise, double* cross,
-    int n, double q, double g, int full_leakage) {
+    int n, double q, double g) {
     const int j=blockIdx.x;
     const long off=(long)j*n;
     double er=0.,bn=0.,wn=0.,mx=0.,cb=0.;
@@ -224,8 +223,7 @@ extern "C" __global__ void result_stats(const double* r, const double* b, const 
         er+=e*e;
         bn+=d*d;
         wn+=a*a;
-        // r=b-Aw, so the exact leakage for nonstationary weights contains -w'r.
-        cb+=a*(full_leakage ? d+e : d);
+        cb+=a*d;
         mx=fmax(mx,fabs(a));
     }
     __shared__ double z0[32],z1[32],z2[32],z3[32],z4[32];
@@ -238,8 +236,9 @@ extern "C" __global__ void result_stats(const double* r, const double* b, const 
         noise[j]=wn;
         cross[j]=cb;
         const double bound=q!=0. ? ((1.+g)*q*matrix[1]*mx+g*matrix[0]*sqrt(wn)) : 0.;
-        const double value=(sqrt(er)+bound)/sqrt(bn)+g;
-        norms[j]=(info[0]==0 && bn>0.) ? value : __longlong_as_double(0x7ff0000000000000LL);
+        const double value=(sqrt(er)+bound)/(bn>0. ? sqrt(bn) : 1.)+g;
+        const bool ok=info[0]==0 && isfinite(value) && (bn>0. || wn==0.);
+        norms[j]=ok ? value : __longlong_as_double(0x7ff0000000000000LL);
     }
 }
 """,
@@ -405,9 +404,8 @@ class PackedResidual:
     six signed radix-256 digits. Each retained diagonal uses an exact
     signed-int8 dot product with a signed-int32 accumulator. Recombination
     into the residual is in FP64 before rounding to the FP32 solve dtype.
-    Rounded digits and omitted lower products
-    affect only the two-correction coadd mode, whose maps are checked
-    against PyImcom. The residual-certified solve uses its usual FP64 path.
+    Rounded digits and omitted lower products only propose corrections.
+    The final weights are checked using the original FP64 overlap.
     """
 
     @staticmethod
@@ -426,13 +424,10 @@ class PackedResidual:
         self.b = cp.empty((columns, _INT_LEVELS * p), dtype=cp.int8)
         self.eb = cp.empty(columns, dtype=cp.int32)
         self.partials = cp.empty((_INT_LEVELS, columns, p), dtype=cp.int32)
-        if isinstance(matrix, EncodedOverlap):
-            self.a, self.ea, self.factor = matrix.digits, matrix.exponents, matrix.factor
-        else:
-            self.a = cp.empty((p, _INT_LEVELS * p), dtype=cp.int8)
-            self.ea = cp.empty(p, dtype=cp.int32)
-            self.factor = cp.empty((n, n), dtype=cp.float32)
-            self._digits(matrix, self.a, self.ea, n, p, self.factor)
+        self.a = cp.empty((p, _INT_LEVELS * p), dtype=cp.int8)
+        self.ea = cp.empty(p, dtype=cp.int32)
+        self.factor = cp.empty((n, n), dtype=cp.float32)
+        self._digits(matrix, self.a, self.ea, n, p, self.factor)
 
     def _digits(self, matrix, dst, exponents, rows, padded_rows, factor):
         self._pack(
@@ -517,52 +512,3 @@ class PackedResidual:
             ),
         )
         return residual
-
-
-@cache
-def _output_kernel(cp):
-    return cp.RawKernel(
-        r"""
-extern "C" __global__ void imcom_stationary_maps(const double* w,const double* b,int n,
-         float* fp32,double* noise,double* cross) {
-    const int column=blockIdx.x, t=threadIdx.x, lane=t&31, warp=t>>5;
-    const long start=(long)column*n;
-    double x=0.,y=0.;
-    for(int i=t;i<n;i+=blockDim.x) {
-        const long at=start+i;
-        const double a=w[at];
-        x=fma(a,a,x);
-        y=fma(a,b[at],y);
-        if(fp32) fp32[at]=(float)a;
-    }
-    for(int k=16;k>0;k/=2) {
-        x+=__shfl_down_sync(0xffffffff,x,k);
-        y+=__shfl_down_sync(0xffffffff,y,k);
-    }
-    __shared__ double dn[8],dv[8];
-    if(lane==0) {dn[warp]=x; dv[warp]=y;}
-    __syncthreads();
-    if(warp==0) {
-        x=lane<8 ? dn[lane] : 0.;
-        y=lane<8 ? dv[lane] : 0.;
-        for(int k=4;k>0;k/=2) {
-            x+=__shfl_down_sync(0xffffffff,x,k);
-            y+=__shfl_down_sync(0xffffffff,y,k);
-        }
-        if(lane==0) {noise[column]=x; cross[column]=y;}
-    }
-}
-""",
-        "imcom_stationary_maps",
-    )
-
-
-def stationary_products(cp, weights, targets, *, fp32_output):
-    """Reduce the unrounded weights and optionally emit the FP32 host payload."""
-    n, m = weights.shape
-    out = cp.empty_like(weights, dtype=cp.float32, order="F") if fp32_output else None
-    noise, cross = cp.empty(m, dtype=cp.float64), cp.empty(m, dtype=cp.float64)
-    _output_kernel(cp)(
-        (m,), (256,), (weights, targets, np.int32(n), np.uintp(0) if out is None else out, noise, cross)
-    )
-    return weights if out is None else out, noise, cross

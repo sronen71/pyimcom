@@ -7,6 +7,7 @@ the recorded events before using the Gram matrix and target overlaps.
 
 import os
 from collections import Counter, deque
+from functools import cache
 from itertools import combinations_with_replacement
 from pathlib import Path
 from time import perf_counter
@@ -15,8 +16,6 @@ import numpy as np
 from scipy.fft import irfft2, rfft2
 
 from .adjoint import AdjointUnavailable, solve_adjoint_products
-from .encoded_overlap import OverlapEncoder
-from .mode_cuda import PackedResidual
 from .overlap_cuda import (
     NativePairCache,
     PackedOverlapTables,
@@ -27,6 +26,20 @@ from .overlap_cuda import (
 from .overlap_host import HostCorrelationPrep, correlation_indices, native_correlation_windows
 from .refinement import RefinementInfo
 from .regularization import solve_regularization_nodes, solve_single_node
+
+
+@cache
+def _add_flat_penalty(cp):
+    return cp.ElementwiseKernel(
+        "raw int32 labels, raw int32 exposure, raw float64 offsets, int32 n, int32 npsf, float64 flat",
+        "float64 gram",
+        """
+        const int a=labels[i/n], b=labels[i%n];
+        gram -= offsets[(long)a*npsf+b];
+        if (exposure[a]==exposure[b]) gram += flat;
+        """,
+        "imcom_add_flat_penalty",
+    )
 
 
 def _overlap_cache_plan(stamp_anchors, group_sizes, nfft, table_width):
@@ -75,7 +88,6 @@ class OverlapAtlas:
         leakage_limit,
         noise_limit,
         fft_grid=None,
-        encode=False,
         host_workers=0,
     ):
         self.cp = cp
@@ -96,8 +108,6 @@ class OverlapAtlas:
         self.active_key, self.active = None, None
         self.uploads = deque()
         self.projected_groups = self.correlation_planes = self.interpolated_entries = 0
-        self.encoded_stamps = 0
-        self.replays = []
         self.profile = bool(os.environ.get("IMCOM_PROFILE"))
         self.events = []
         self.adjoint_rejections = Counter()
@@ -106,6 +116,9 @@ class OverlapAtlas:
         self.nc, self.scale = np.int32(ps.PSFOvl.nc), np.float64(ps.PSFGrp.dscale)
         self.c, self.kappac = c, kappac
         self.penalty = c * float(kappac[0])
+        self.flat_penalty = np.float64(ps.PSFOvl.flat_penalty)
+        if self.flat_penalty:
+            self.group_exposures = {key: tuple(spec.sources) for key, spec in groups.items()}
         self.leakage_limit, self.noise_limit = leakage_limit, noise_limit
         if len(kappac) > 1:
             from ..lakernel import build_reduced_T_wrap
@@ -114,9 +127,6 @@ class OverlapAtlas:
         routine_path = Path(ps.__file__).with_name("routine.py")
         self.gram_kernel, self.cached_gram, self.cross_kernel, pair_kernel = overlap_kernels(
             cp, routine_path, width, self.scale, windowed=True
-        )
-        self.encoder = (
-            OverlapEncoder(cp, routine_path, windowed=True, mirror_factor=False) if encode else None
         )
         self.native = NativePairCache(cp, pair_kernel, self.tiles, (rows for rows, _ in geometry), cache)
         psf_width = ps.PSFGrp.nsamp
@@ -243,6 +253,17 @@ class OverlapAtlas:
                     )
         self.pack(planes, windows)
         self.correlation_planes += len(planes)
+        if self.flat_penalty:
+            # Stock PSFOvl normalizes by the full projected group sizes, not
+            # by the number of exposures with pixels selected for this stamp.
+            sizes = np.diff(ends)
+            counts = np.repeat(sizes, sizes)
+            exposure = np.fromiter(
+                (e for anchor in anchors for e in self.group_exposures[anchor]), np.int32, count=npsf
+            )
+            self.flat_terms = cp.asarray(exposure), cp.asarray(
+                self.flat_penalty / np.sqrt(np.multiply.outer(counts, counts))
+            )
         self.active_key = anchors
         self.active = cp.asarray(lookup[np.triu_indices(npsf)]), cp.asarray(cross), offsets, npsf
         return self.active
@@ -272,30 +293,16 @@ class OverlapAtlas:
             start_gram = perf_counter()
             gathered = self.native.gather(selections, offsets, planes, npsf, s, nc, inv_ds)
             tiles = (n + 31) // 32
-            if self.encoder is not None and PackedResidual.supports(n):
-                # A replay after eviction needs the original planes, but not
-                # the native tile arena, which can already be reused.
-                retained = tuple(self.pairs[p] for p in combinations_with_replacement(anchors, 2))
-
-                def replay(_retained=retained):
-                    self.replays.append(None)
-                    dense = cp.empty((n, n), dtype=cp.float64)
-                    self.gram_kernel(
-                        (tiles, tiles),
-                        (32, 8),
-                        (planes, xy, g, dense, s, np.int32(n), np.int32(npsf), nc, inv_ds),
-                    )
-                    return dense
-
-                gram = self.encoder(planes, xy, g, s, npsf, nc, inv_ds, self.penalty, gathered, replay)
-                self.encoded_stamps += 1
-            else:
-                gram = cp.empty((n, n), dtype=cp.float64)
-                kernel = self.cached_gram if gathered else self.gram_kernel
-                kernel(
-                    (tiles, tiles),
-                    (32, 8),
-                    (planes, xy, g, gram, s, np.int32(n), np.int32(npsf), nc, inv_ds) + gathered,
+            gram = cp.empty((n, n), dtype=cp.float64)
+            kernel = self.cached_gram if gathered else self.gram_kernel
+            kernel(
+                (tiles, tiles),
+                (32, 8),
+                (planes, xy, g, gram, s, np.int32(n), np.int32(npsf), nc, inv_ds) + gathered,
+            )
+            if self.flat_penalty:
+                _add_flat_penalty(cp)(
+                    g, *self.flat_terms, np.int32(n), np.int32(npsf), self.flat_penalty, gram
                 )
             self.native.release(selections)
             self.gram_host_seconds += perf_counter() - start_gram
@@ -346,13 +353,11 @@ class OverlapAtlas:
             values = None
             if adjoint_inputs is not None and not getattr(solver, "adjoint_disabled", False):
                 try:
-                    data, n_exposures = adjoint_inputs(stamp)
                     values = solve_adjoint_products(
                         solver,
                         gram,
                         rhs.T,
-                        data,
-                        n_exposures,
+                        adjoint_inputs(stamp),
                         c=self.c,
                         kappac=self.kappac,
                         leakage_limit=self.leakage_limit,
@@ -392,8 +397,6 @@ class OverlapAtlas:
             rhs.T,
             self.penalty,
             overwrite_overlap=True,
-            enforce_tolerance=self.certify,
-            fp32_output=True,
             targets_ready=ready,
         )
         if self.profile:

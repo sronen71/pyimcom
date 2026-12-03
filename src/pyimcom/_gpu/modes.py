@@ -6,14 +6,13 @@ from functools import cache
 
 import numpy as np
 
-from .encoded_overlap import EncodedOverlap
+from .direct import FP64_PANEL, blocked_cholesky_solve
 from .mode_cuda import (
     ModeTransform,
     PackedResidual,
     factor_panel_mirror,
     inverse_panel_inputs,
     refinement_kernels,
-    stationary_products,
 )
 from .refinement import (
     _EARLY_MANTISSA_BITS,
@@ -23,9 +22,13 @@ from .refinement import (
     _cublas_library,
 )
 
-# The fixed-correction coadd is accepted by output checks, not a residual
-# certificate. Leave the residual-checked schedule at higher precision.
-_STATIONARY_MANTISSA_BITS = (31, 39, 55)
+# These low-cost products only propose the first corrections. The full FP64
+# check determines whether to keep them or do more work.
+_FAST_MANTISSA_BITS = (31, 39, 55)
+
+# Select a direct factor when the shift is small on the scale of FP32
+# rounding in the Gram matrix. This is a cost heuristic, not an accuracy gate.
+_SMALL_SHIFT = 128 * np.finfo(np.float32).eps
 
 
 class _GaussianModes:
@@ -403,7 +406,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         correction_widths,
         *,
         exactly_symmetric=False,
-        stationary_diagnostics=False,
+        fast_modes=False,
         axis_scale=None,
         **kwargs,
     ):
@@ -419,7 +422,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         super().__init__(**kwargs)
         self.basis = _GaussianModes(self.cp, width, sigma, axis_scale)
         self.correction_widths = tuple(correction_widths)
-        self.stationary_diagnostics = stationary_diagnostics
+        self.fast_modes = fast_modes
         self._integer_dots = int(self.cp.cuda.Device().compute_capability) >= 80
         # An exactly symmetric dense overlap is also its column-major view.
         self.transpose = 0 if exactly_symmetric else 1
@@ -427,40 +430,31 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         self.weight_diagnostics = None
         version = self.blas.getVersion(self.cp.cuda.device.get_cublas_handle())
         self._check_bits = 63 if version == TUNED_CUBLAS_VERSION and exactly_symmetric else 0
+        self._blocked_direct = version == TUNED_CUBLAS_VERSION and self._residual_handle is not None
 
     def _cholesky(self, f, *, inverse=None):
         return _block_cholesky(self, f, inverse=inverse)
 
-    def _mode_solve(self, matrix, targets, *, enforce_tolerance=True, fp32_output=False, targets_ready=None):
+    def _mode_solve(self, matrix, targets, *, targets_ready=None):
         cp, blas = self.cp, self.blas
         n, nrhs = targets.shape
         stream = cp.cuda.get_current_stream().ptr
-        stationary = self.stationary_diagnostics and not enforce_tolerance
+        fast = self.fast_modes
         packed = None
-        encoded = isinstance(matrix, EncodedOverlap)
-        if stationary and self._integer_dots and PackedResidual.supports(n):
+        if fast and self._integer_dots and PackedResidual.supports(n):
             with suppress(cp.cuda.memory.OutOfMemoryError):
                 packed = PackedResidual(cp, blas, matrix, self.correction_widths[0])
-        if encoded and packed is None:
-            return None, math.inf, False
-        if stationary:
+        if fast:
             factor = matrix.astype(cp.float32) if packed is None else packed.factor
+            matrix_norms = np.uintp(0)  # not needed for the ordinary FP64 residual
         else:
             factor = cp.empty((n, n), dtype=cp.float32)
             row_stats = cp.empty((n, 2), dtype=cp.float64)
             self._factor_stats((n,), (256,), (matrix, np.int32(n), factor, row_stats))
             matrix_norms = cp.max(row_stats, axis=0)
-        tile = min(n, 512 if stationary else 768)
-        inverse = cp.empty(((n + tile - 1) // tile, tile, tile), dtype=cp.float32) if stationary else None
+        tile = min(n, 512 if fast else 768)
+        inverse = cp.empty(((n + tile - 1) // tile, tile, tile), dtype=cp.float32) if fast else None
         info = self._cholesky(factor, inverse=inverse)
-        if encoded:
-            info = cp.maximum(info, matrix.overflow[0])
-        if stationary:
-            if not hasattr(self, "_factor_host"):
-                self._factor_host = np.ndarray((), dtype=np.int32, buffer=cp.cuda.alloc_pinned_memory(4))
-                self._factor_ready = cp.cuda.Event(block=True, disable_timing=True)
-            info.get(out=self._factor_host, blocking=False)
-            self._factor_ready.record()
         panels = _InversePanels(self, factor, tile, inverse=inverse)
 
         early, check = self._early_handle, self._residual_handle
@@ -482,7 +476,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
             modes = self.basis.forward(targets)
             weights = panels.apply(modes.astype(cp.float32, order="F")).astype(cp.float64, order="F")
         minus, one = self._minus64.ctypes.data, self._one64.ctypes.data
-        precisions = _STATIONARY_MANTISSA_BITS if stationary else _EARLY_MANTISSA_BITS
+        precisions = _FAST_MANTISSA_BITS if fast else _EARLY_MANTISSA_BITS
         for step, (m, bits) in enumerate(zip(self.correction_widths, precisions, strict=False)):
             if packed is not None:
                 # A mode refined again can use one fewer product diagonal
@@ -502,8 +496,6 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                         raise
                     self._integer_dots = False
                     packed = None
-                    if encoded:
-                        return None, math.inf, False
                     if split:
                         weights = weights.astype(cp.float64, order="F")
                         for update in updates:
@@ -511,7 +503,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                         split = False
             if packed is None:
                 if self._set_early_bits(early, bits) != 0:
-                    return None, math.inf, False
+                    return None, None
                 residual = modes[:, :m].copy(order="F")
                 blas.dgemm(
                     early,
@@ -538,15 +530,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         weights = (
             transform(weights, inverse=True, corrections=updates) if split else self.basis.inverse(weights)
         )
-        if stationary:
-            # PyImcom's stationary expression omits -w.T @ (b - A @ w)/C.
-            # Use only for the externally validated fixed-correction experiment.
-            weights, noise, cross = stationary_products(cp, weights, targets, fp32_output=fp32_output)
-            self.weight_diagnostics = noise, cross
-            # The factor status precedes the solves and output transfers on
-            # this stream. Checking it need not synchronize those operations.
-            self._factor_ready.synchronize()
-            return (None, math.inf, False) if int(self._factor_host) else (weights, None, False)
+        del packed, modes, updates
         residual = cp.empty_like(targets, order="F")
         norms = cp.empty(nrhs, dtype=cp.float64)
         noise, cross = cp.empty_like(norms), cp.empty_like(norms)
@@ -584,7 +568,6 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                     np.int32(n),
                     np.float64(quantization),
                     np.float64(gamma),
-                    np.int32(not enforce_tolerance),
                 ),
             )
             return float(cp.max(norms))
@@ -592,7 +575,8 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         # Bound fixed-point truncation (including omitted slice products) and
         # roundoff before accepting the residual. An inconclusive bound invokes
         # the original automatic-precision FP64 product, not a looser test.
-        p = self._check_bits
+        corrections = len(self.correction_widths)
+        p = 0 if fast else self._check_bits
         if p and self._set_early_bits(early, p) == 0:
             slices = (p + 8) // 8
             u = 2.0**-53
@@ -600,12 +584,23 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
             gamma = steps * u / (1 - steps * u)
             quantization = 4 * (slices + 2) * 2.0**-p * n * math.sqrt(n)
             upper = 1.001 * verify(early, quantization, gamma)
-            if math.isfinite(upper) and (not enforce_tolerance or upper <= self.tolerance):
+            if upper <= self.tolerance:
                 self.weight_diagnostics = noise, cross
-                return weights, upper, True
-        error = verify(check)
-        self.weight_diagnostics = noise, cross
-        return weights, error, False
+                return weights, RefinementInfo(corrections, upper, False, True, True)
+        # Refine the current weights using the residual and factor already in
+        # memory. A normal stamp needs no restart from an unrefined solve.
+        previous = math.inf
+        limit = self.max_corrections if fast else corrections
+        for step in range(corrections, limit + 1):
+            error = verify(check)
+            if error <= self.tolerance:
+                self.weight_diagnostics = noise, cross
+                return weights, RefinementInfo(step, error, False, True)
+            if not error < previous or step == limit:
+                break
+            previous = error
+            weights += panels.apply(residual.astype(cp.float32, order="F"))
+        return None, None
 
     def solve(
         self,
@@ -614,18 +609,9 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         penalty,
         *,
         overwrite_overlap=False,
-        enforce_tolerance=True,
-        fp32_output=False,
         targets_ready=None,
     ):
-        """Solve with the usual residual gate unless the caller validates the maps.
-
-        With a fixed correction budget the residual is still measured, and
-        its contribution is included in the leakage diagnostic unless the
-        externally checked stationary expression is explicitly requested.
-        That path can also return FP32 weights for host application while
-        still computing its diagnostics from the unrounded FP64 weights.
-        """
+        """Use the FP64 residual gate or a direct FP64 factorization."""
         from cupy_backends.cuda.libs import cusolver
 
         cp = self.cp
@@ -637,33 +623,6 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         ):
             cp.cuda.get_current_stream().wait_event(targets_ready)
             targets_ready = None
-        if isinstance(overlap, EncodedOverlap):
-            if (
-                not enforce_tolerance
-                and self.stationary_diagnostics
-                and self._early_handle is not None
-                and self.max_corrections >= len(self.correction_widths)
-                and targets.shape == (len(overlap), self.basis.width**2)
-            ):
-                try:
-                    weights, error, bounded = self._mode_solve(
-                        overlap,
-                        cp.asfortranarray(targets, dtype=cp.float64),
-                        enforce_tolerance=False,
-                        fp32_output=fp32_output,
-                        targets_ready=targets_ready,
-                    )
-                    if weights is not None:
-                        return weights, RefinementInfo(
-                            len(self.correction_widths), error, False, True, bounded
-                        )
-                except (self.blas.CUBLASError, cusolver.CUSOLVERError):
-                    pass
-            # A packing range or backend failure never substitutes a different
-            # matrix. Replay the untouched FP64 overlaps and use the usual path.
-            overlap = overlap.materialize()
-            overwrite_overlap = True
-            self.weight_diagnostics = None
         if (
             self._early_handle is None
             or self.max_corrections < len(self.correction_widths)
@@ -685,28 +644,36 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         )
         matrix = overlap if overwrite else cp.array(overlap, dtype=cp.float64, order="C", copy=True)
         diagonal = cp.arange(len(matrix))
-        original_diagonal = matrix[diagonal, diagonal] if overwrite else None
-        matrix[diagonal, diagonal] += penalty
+        original_diagonal = matrix[diagonal, diagonal]
+        tiled = self.fast_modes and self._blocked_direct and len(matrix) >= 2 * FP64_PANEL
+        direct_first = tiled and penalty <= _SMALL_SHIFT * float(cp.max(cp.abs(original_diagonal)))
+        matrix[diagonal, diagonal] = original_diagonal + penalty
+        targets = cp.asfortranarray(targets, dtype=cp.float64)
         try:
-            weights, error, bounded = self._mode_solve(
-                matrix,
-                cp.asfortranarray(targets, dtype=cp.float64),
-                enforce_tolerance=enforce_tolerance,
-                fp32_output=fp32_output,
-                targets_ready=targets_ready,
-            )
-            accepted = (
-                not enforce_tolerance
-                if error is None
-                else math.isfinite(error) and (not enforce_tolerance or error <= self.tolerance)
-            )
-            if weights is not None and accepted:
-                return weights, RefinementInfo(len(self.correction_widths), error, False, True, bounded)
-        except (self.blas.CUBLASError, cusolver.CUSOLVERError):
-            pass
-        if overwrite:
-            matrix[diagonal, diagonal] = original_diagonal
-        self.weight_diagnostics = None
+            if not direct_first:
+                try:
+                    weights, info = self._mode_solve(matrix, targets, targets_ready=targets_ready)
+                    if weights is not None:
+                        return weights, info
+                except (self.blas.CUBLASError, cusolver.CUSOLVERError):
+                    pass
+            if tiled:
+                try:
+                    weights = blocked_cholesky_solve(self, matrix, targets, targets_ready=targets_ready)
+                    return weights, RefinementInfo(0, None, True)
+                except (
+                    self.blas.CUBLASError,
+                    cusolver.CUSOLVERError,
+                    cp.cuda.memory.OutOfMemoryError,
+                    cp.linalg.LinAlgError,
+                ):
+                    # Retry the stock GPU factor before deciding that A needs repair.
+                    if targets_ready is not None:
+                        cp.cuda.get_current_stream().wait_event(targets_ready)
+                    return self._direct(matrix, targets), RefinementInfo(0, None, True)
+        finally:
+            if overwrite:
+                matrix[diagonal, diagonal] = original_diagonal
         if targets_ready is not None:
             cp.cuda.get_current_stream().wait_event(targets_ready)
         return super().solve(overlap, targets, penalty)

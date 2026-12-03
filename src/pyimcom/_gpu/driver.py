@@ -231,7 +231,7 @@ def _adjoint_inputs(stamp):
     for row in _input_segments(stamp):
         for e, (lo, hi) in enumerate(zip(row[:-1], row[1:], strict=True)):
             columns[lo:hi, e] = 1
-    return columns, n_exp
+    return columns
 
 
 def _render(taper, stamp, values, cp, *, columns=None):

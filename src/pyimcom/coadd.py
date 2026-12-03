@@ -1631,8 +1631,9 @@ class Block:
         self.build_input_stamps()
         # this produces: instamps (2D list)
 
-        self.coadd_output_stamps(sim_mode=True)
-        # this produces: sysmata (object), sysmatb (object), outstamps (2D list)
+        if self.cfg.linear_algebra != "GPUCholesky":
+            self.coadd_output_stamps(sim_mode=True)
+        # The CUDA path prepares stock matrices only when explicit weights are needed.
         self.coadd_output_stamps(sim_mode=False)
         # this produces: out_map, T_weightmap, and additional output maps
 
@@ -1927,9 +1928,17 @@ class Block:
         self.inimages = [inimage for inimage in self.inimages if inimage.is_relevant]
         self.n_inimage = len(self.inimages)
 
+    def _clear_output_stamp_plan(self) -> None:
+        """Release explicit weights and overlaps tied to the old input stamps."""
+        if hasattr(self, "sysmata"):
+            self.sysmata.clear()
+            self.sysmatb.clear()
+            del self.sysmata, self.sysmatb, self.outstamps
+
     def build_input_stamps(self) -> None:
         """Build input stamps from input images."""
 
+        self._clear_output_stamp_plan()
         n1P = self.cfg.n1P  # shortcuts
         pad = self.cfg.postage_pad
 
@@ -2035,6 +2044,8 @@ class Block:
         sim_mode : bool, optional
             Whether to count references without actually making inpsfgrp.
             See the docstring of psfutil.SysMatA._compute_iisubmats.
+            This also prepares explicit output stamps on CUDA, for example
+            to call an individual stamp with ``save_t=True``.
         visualize : bool, optional
             Perform visualizations? (Usually just for testing.)
 
@@ -2045,13 +2056,11 @@ class Block:
         """
 
         fused_gpu = False
-        if self.cfg.linear_algebra == "GPUCholesky":
+        if self.cfg.linear_algebra == "GPUCholesky" and not sim_mode and not hasattr(self, "sysmata"):
             from ._gpu.driver import uses_fused_pipeline
 
             fused_gpu = uses_fused_pipeline(self, visualize)
-            if fused_gpu and sim_mode:
-                return
-            if not fused_gpu and not sim_mode and not hasattr(self, "outstamps"):
+            if not fused_gpu:
                 self.coadd_output_stamps(sim_mode=True, visualize=visualize)
 
         if sim_mode:  # count references to PSF overlaps and system submatrices
@@ -2383,16 +2392,12 @@ class Block:
     def clear_all(self) -> None:
         """Free up all memory spaces."""
 
+        self._clear_output_stamp_plan()
         if self.cfg.tempfile is not None:
             self.cache_dir.rmdir()
 
         del self.obsdata, self.obslist, self.outwcs
         del self.outpsfgrp, self.outpsfovl
-        if hasattr(self, "sysmata"):
-            self.sysmata.clear()
-            del self.sysmata
-            self.sysmatb.clear()
-            del self.sysmatb
         del self.out_map, self.T_weightmap
 
         outmaps = self.cfg.outmaps  # shortcut

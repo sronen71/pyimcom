@@ -10,7 +10,6 @@ from time import perf_counter
 import numpy as np
 
 from .adjoint import joint_rhs_kernel, stationarity_kernel
-from .mode_cuda import PackedResidual
 from .modes import GaussianImcomWeightSolver, PanelImcomWeightSolver
 from .overlap_atlas import OverlapAtlas
 from .overlap_cuda import correlation_fft_size
@@ -19,12 +18,12 @@ from .projection import OrderedPsfProjection, PsfGroup, PsfSource
 from .refinement import TUNED_CUBLAS_VERSION
 
 
-def _choose_solve_streams(version, free, cache_bytes, largest, width, *, fast, compact, cap, n_nodes=1):
+def _choose_solve_streams(version, free, cache_bytes, largest, width, *, fast, cap, n_nodes=1):
     """Limit the concurrent solves to the memory available after overlap caching."""
     if version != TUNED_CUBLAS_VERSION:
         return 1
-    supported = (4 if compact else 3) if fast else 2
-    stamp_bytes = (16 if compact else 24) * largest**2 + (40 + 8 * (n_nodes - 1)) * largest * width**2
+    supported = 3 if fast else 2
+    stamp_bytes = 24 * largest**2 + (40 + 8 * (n_nodes - 1)) * largest * width**2
     # Budget for queued assemblies and stream-ordered allocations as well as
     # the working solve. Leave fixed space for FFTs and CUDA library scratch.
     per_stream = (5 * stamp_bytes + 1) // 2
@@ -131,6 +130,7 @@ def run_gpu(
     _configure_cuda_waits()
     device_id = cp.cuda.Device().id
     adaptive = len(kappac) > 1
+    fast = stationary and (not adaptive or not certify)
 
     def finish_with_inputs(stamp, products, _prepared):
         # Gram and RHS allocations belong to the atlas stream. Retain them
@@ -197,8 +197,8 @@ def run_gpu(
             sigma,
             widths,
             exactly_symmetric=True,
-            stationary_diagnostics=stationary,
-            axis_scale=axis_scale if stationary and not certify else None,
+            fast_modes=fast,
+            axis_scale=axis_scale if fast else None,
         )
 
     # Prepare only group specifications here, not any projection or overlap.
@@ -210,13 +210,6 @@ def run_gpu(
     if version != TUNED_CUBLAS_VERSION:
         adjoint_inputs = None
     memory = cp.cuda.Device().mem_info[0]
-    encode = (
-        len(kappac) == 1
-        and stationary
-        and not certify
-        and version == TUNED_CUBLAS_VERSION
-        and int(cp.cuda.Device().compute_capability) >= 80
-    )
     largest = max(
         sum(len(tiles[k][0]) if rows is None else len(rows) for k, rows in selections)
         for selections, _ in geometry
@@ -227,7 +220,7 @@ def run_gpu(
         host = stack.enter_context(ThreadPoolExecutor(max_workers=n_host)) if n_host else None
         if projection is None:
             projection = stack.enter_context(
-                project_psfs(specs, ps, workers, fast_wcs=stationary and not certify)
+                project_psfs(specs, ps, workers, fast_wcs=fast)
             )
         else:
             projection.extend(specs)
@@ -249,20 +242,17 @@ def run_gpu(
             leakage_limit=leakage_limit,
             noise_limit=noise_limit,
             fft_grid=fft_grid,
-            encode=encode,
             host_workers=fft_workers,
         )
         if atlas.host:
             stack.enter_context(atlas.host)
-        atlas.certify = certify
         nlanes = _choose_solve_streams(
             version,
             memory,
             atlas.cache_bytes,
             largest,
             width,
-            fast=stationary and not certify,
-            compact=encode and PackedResidual.supports(largest),
+            fast=fast,
             cap=max_solve_streams,
             n_nodes=len(kappac),
         )
@@ -324,24 +314,15 @@ def run_gpu(
 
         result = collect(solve())
         atlas.synchronize()
-        basis = lanes[0].solver.basis if encode else None
-        initial_fp32_modes = (
-            max(widths[0], basis.full_precision_modes)
-            if basis is not None and basis.transform is not None
-            else width**2
-        )
         stats = dict(
             cublas=version,
             solve_streams=nlanes,
             correction_widths=None if adaptive else widths,
             relative_residual_tolerance=(lanes[0].solver.tolerance if adaptive else None),
-            initial_fp32_modes=int(initial_fp32_modes),
             gpu_solve_streams_cap=max_solve_streams,
             gpu_free_bytes=memory,
             planned_overlap_cache_bytes=atlas.cache_bytes,
             fft_grid=atlas.pack.nfft,
-            encoded_stamps=atlas.encoded_stamps,
-            dense_overlap_replays=len(atlas.replays),
             projected_groups=atlas.projected_groups,
             gpu_spectrum_groups=atlas.gpu_spectrum_groups,
             projection_workers=workers,

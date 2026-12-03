@@ -50,16 +50,22 @@ product structure are retained. No translation-only dither assumption is made.
 - **Overlap reuse within a run.** FFTs generate the required correlation lags.
   A rolling cache retains the correlation planes and native-pixel overlap tiles
   still referenced by neighboring stamps. CUDA gathers the exact selected
-  rows and evaluates the same D5512 interpolation stencil. The cache is not
-  carried across blocks or jobs.
+  rows and evaluates the same D5512 interpolation stencil. A nonzero
+  `FLATPEN` adds the stock exposure-pair penalty on the device after assembly.
+  Zero `FLATPEN` needs no additional GPU pass. The cache is not carried
+  across blocks or jobs.
 - **Wide solves.** FP32 Cholesky factors supply preconditioners. Mixed-precision
   iterative refinement applies corrections to the original system. The
   explicit-weight path checks the FP64 residual, with a preconditioned Krylov
   retry and direct FP64 CUDA Cholesky available when needed. If an overlap has
   a sufficiently negative eigenvalue to break factorization, the GPU estimates
   and checks the lowest eigenvalue and applies the stock diagonal repair.
-  Single-node Gaussian targets use a full output-mode transform to schedule
-  the two corrective passes. No target modes are removed.
+  Single-node Gaussian targets can use a full output-mode transform to
+  propose two short corrections. They pass the FP64 residual check on every
+  original target column before using those weights. If more corrections
+  are needed, they reuse the original factor. On the tuned CUDA path, large,
+  weakly regularized stamps go directly to a blocked FP64 Cholesky solve to
+  avoid the cost of repeated refinement. No target modes are removed.
 - **Adjoint image application.** On stable multi-node stamps, the backend
   estimates the small mixing tables from stationary energies and the
   resolvent identity. It packs the initial weights and residuals of all nodes
@@ -67,9 +73,10 @@ product structure are retained. No translation-only dither assumption is made.
   applying the weights to an input layer \(d\) can use
   \(w_j^\mathsf{T}d=b^\mathsf{T}(A+\lambda_j I)^{-1}d\). The high-accuracy
   work can then refine a small number of image-layer and exposure-indicator
-  columns rather than every output weight column. If factorization,
-  contraction, or the mixing-table checks fail, the stamp is solved with
-  explicit GPU weights.
+  columns rather than every output weight column. Every node with a nonzero
+  mixing coefficient uses a narrow solve that must meet the FP64 residual
+  tolerance. If factorization, contraction, a layer solve, or the mixing-table
+  checks fail, the stamp is solved with explicit GPU weights.
 - **Device transfers.** Memory-aware CUDA streams overlap assembly and solves.
   The GPU applies the weights and transfers the reduced stamp products, not
   all intermediate weights. The existing PyImcom code blends the finished
@@ -95,16 +102,20 @@ The private implementation lives in [`src/pyimcom/_gpu`](../src/pyimcom/_gpu).
 
 Multiple target PSFs, split PSFs, non-D5512 interpolators, Fourier PSF
 reweighting, and on-disk overlap storage retain the stock overlap assembly and
-use the CUDA solver for explicit weights. Requests to visualize or save a
-stamp's full weight matrix also retain that path. These features are not
-subject to the speedups below. The fastest fixed-point routines were verified
-with cuBLAS 13.1.0 (`nvidia-cublas==13.10.1.6`). Other compatible cuBLAS
+use the CUDA solver for explicit weights, as do requests to visualize a stamp.
+To retain a stamp's full weights without plotting, prepare the input stamps,
+call `block.coadd_output_stamps(sim_mode=True)`, and then call
+`block.outstamps[j][i](save_t=True)`. Ordinary fused GPU coadds do not run this
+explicit setup. These features are not subject to the speedups below.
+The fastest fixed-point routines were verified
+with cuBLAS 13.10.1 (`nvidia-cublas==13.10.1.6`). Other compatible cuBLAS
 versions can use the GPU, but may use a slower CUDA numerical path.
 
 The fast path is validated against the **final science and white-noise images**.
 It is not a claim that every weight, diagnostic, or discrete penalty decision
 matches stock PyImcom. Diagnostic maps are produced and compared separately.
-Some did not meet the much tighter diagnostic tolerances in both survey tests.
+The OpenUniverse run passed the separate diagnostic limits. Some H158
+diagnostics did not.
 
 The matched patch runs used automatic FFT sizing, an RTX 5070 Ti, four allowed CPU cores, one CPU
 BLAS thread, and `KAPPAC = [1e-5, 1e-4, 1e-3]`. Timing ran from decoded FITS
@@ -117,8 +128,8 @@ reference.
 
 | Matched patch | Stock Cholesky | CUDA Cholesky | Speedup |
 |---|---:|---:|---:|
-| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 3.31 s | 103.2× |
-| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 104.89 s | 112.5× |
+| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 11.64 s | 29.3× |
+| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 106.79 s | 110.5× |
 
 Both resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
 patch and separately in every represented detector-edge band. These are

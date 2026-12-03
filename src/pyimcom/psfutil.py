@@ -1829,6 +1829,7 @@ class SysMatA:
 
         # dictionary of A submatrices; ii stands for input-input
         self.iisubmats = {}
+        self._spill_files = set()
         # reference counts for the A submatrices
         # see the static method iisubmat_dist defined below for why 13
         self.iisubmats_ref = np.zeros((blk.cfg.n1P + 2, blk.cfg.n1P + 2, 13), dtype=np.uint8)
@@ -2094,6 +2095,7 @@ class SysMatA:
                 if fpath.exists():
                     self.iisubmats[(ji_st1, ji_st2)] = np.load(str(fpath))
                     fpath.unlink()
+                    self._spill_files.discard(fpath)
                     del fname, fpath
                 else:
                     self._compute_iisubmats(ji_st1, ji_st2, sim_mode, visualize=visualize)
@@ -2114,6 +2116,7 @@ class SysMatA:
             fname = "iisubmat_" + "_".join(f"{ji:02d}" for ji in ji_st1 + ji_st2) + ".npy"
             fpath = self.blk.cache_dir / fname
             with open(str(fpath), "wb") as f:
+                self._spill_files.add(fpath)
                 np.save(f, arr)
             del self.iisubmats[(ji_st1, ji_st2)], fname, fpath
 
@@ -2122,6 +2125,9 @@ class SysMatA:
     def clear(self) -> None:
         """Free up memory space."""
 
+        for path in self._spill_files:
+            path.unlink(missing_ok=True)
+        self._spill_files.clear()
         del self.iisubmats_ref
 
 

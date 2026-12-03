@@ -85,15 +85,40 @@ def divided_covariance(d, variance, penalties):
     return covariance
 
 
+def _checked_layer_solve(solver, precondition, residual, data32, norm2):
+    """Reuse the node's factor and check every applied RHS in FP64."""
+    cp = solver.cp
+    early = solver._early_handle
+    q = precondition(data32.copy(order="F")).astype(cp.float64, order="F")
+    precisions = (39, 47, 55, 63)[: solver.max_corrections]
+    for bits in precisions:
+        if solver._set_early_bits(early, bits):
+            raise AdjointUnavailable("fixed-point mantissa control unavailable")
+        q += precondition(residual(q, early).astype(cp.float32, order="F"))
+
+    previous = np.inf
+    tolerance2 = solver.tolerance**2
+    for step in range(len(precisions), solver.max_corrections + 1):
+        r = residual(q, solver._residual_handle)
+        error2 = float(cp.max(cp.sum(r * r, axis=0) / norm2))
+        if error2 <= tolerance2:
+            return q
+        if not error2 < previous or step == solver.max_corrections:
+            break
+        previous = error2
+        q += precondition(r.astype(cp.float32, order="F"))
+    raise AdjointUnavailable("layer solve did not meet the FP64 residual tolerance")
+
+
 def solve_adjoint_products(
-    solver, overlap, targets, applied, n_masses, *, c, kappac, leakage_limit, noise_limit, select
+    solver, overlap, targets, applied, *, c, kappac, leakage_limit, noise_limit, select
 ):
     """Use adjoints for the image layers when the reduced solution is stable.
 
     The shifts, mask-selected overlap, and stock reduced-basis selector are
     unchanged. Broad FP32 solves estimate stationary energies and variances.
-    The narrow adjoint solves refine their application to the actual data.
-    This is a final-image-validated fast path, not a full residual certificate.
+    Every contributing node applies its weights through a checked narrow
+    solve. This does not certify the approximate reduced-basis tables.
     """
     cp, blas = solver.cp, solver.blas
     handle = solver._early_handle
@@ -110,8 +135,6 @@ def solve_adjoint_products(
     one32 = solver._one32.ctypes.data
     zero32 = np.array(0.0, dtype=np.float32)
     one, minus = solver._one64.ctypes.data, solver._minus64.ctypes.data
-    data = cp.asarray(applied, order="F", dtype=cp.float64)
-    data32 = data.astype(cp.float32, order="F")
     targets = cp.asfortranarray(targets, dtype=cp.float64)
     n, m = targets.shape
     target_rhs32 = targets.astype(cp.float32, order="F")
@@ -119,14 +142,6 @@ def solve_adjoint_products(
     idx = cp.arange(n)
     diagonal = overlap[idx, idx]
     base = overlap.astype(cp.float32)
-
-    def residual(x, b, math_handle):
-        r = b.copy(order="F")
-        # The CUDA overlap assembly uses canonical (min, max) pixel pairs.
-        blas.dgemm(
-            math_handle, 0, 0, n, b.shape[1], n, minus, overlap.data.ptr, n, x.data.ptr, n, one, r.data.ptr, n
-        )
-        return r
 
     factors = []
     try:
@@ -169,13 +184,7 @@ def solve_adjoint_products(
 
         # Use each stationary energy and residual update to build the small
         # covariance tables without a Gram product of all the wide weights.
-        energy_terms, variance_terms, projected_products, projected_updates, contraction_rates = (
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
+        energy_terms, variance_terms, contraction_rates = [], [], []
         for i, (penalty, pre) in enumerate(zip(penalties, factors, strict=True)):
             w = joint_weights[:, i * m : (i + 1) * m]
             r = joint_residuals[:, i * m : (i + 1) * m]
@@ -213,9 +222,6 @@ def solve_adjoint_products(
                 theta = cp.clip(theta, -0.25, 0.25)
                 tail = cp.asfortranarray(update * (theta / (1.0 - theta)).astype(cp.float32))
             variance_terms.append(cp.sum(w * w, axis=0) + 2 * cp.sum(w * tail, axis=0))
-            change = tail.T.astype(cp.float64) @ data
-            projected_products.append(w.T @ data + change)
-            projected_updates.append(change)
         del joint_weights, joint_residuals, base, w, r, update, product, tail
 
         (energy, variance) = (a.T for a in cp.stack((cp.stack(energy_terms), cp.stack(variance_terms))).get())
@@ -235,42 +241,34 @@ def solve_adjoint_products(
             or np.any(np.abs(coeff[:, 1:]) > 0.01)
         ):
             raise AdjointUnavailable("regularization nodes are strongly mixed")
-        coeff = cp.asarray(coeff.T)
-
-        def image_part(x, a):
-            return x[:, n_masses:] * a[:, None]
-
-        total = sum(image_part(x, a) for x, a in zip(projected_products, coeff, strict=True))
-        norms = cp.maximum(cp.linalg.norm(total, axis=0), 1e-20)
-        changes = (
-            cp.stack(
-                [
-                    cp.linalg.norm(image_part(x, a), axis=0)
-                    for x, a in zip(projected_updates, coeff, strict=True)
-                ]
-            )
-            / norms
-        )
-        contraction = cp.stack(contraction_rates)
-        changes *= cp.minimum(1.0, 4 * contraction / cp.maximum(0.1, 1 - contraction))[:, None]
-        flags = cp.concatenate((contraction[:, None], changes), axis=1).get()
-        if not np.isfinite(flags).all() or np.any(flags[:, 0] >= 1.0):
+        contraction = cp.stack(contraction_rates).get()
+        if not np.isfinite(contraction).all() or np.any(contraction >= 1.0):
             raise AdjointUnavailable("insufficient refinement contraction")
-        # Only refine nodes whose estimated remaining error can affect the
-        # actual image layers. The second solve has few right-hand sides.
-        refined = tuple(map(int, np.flatnonzero(np.any(flags[:, 1:] > 3e-7, axis=1))))
+
+        # Use the inexpensive narrow solves for every nonzero contribution.
+        # A small estimated update is not evidence that a projected layer
+        # is accurate, so do not apply the approximate wide weights here.
+        refined = tuple(map(int, np.flatnonzero(np.any(coeff != 0, axis=0))))
+        coeff = cp.asarray(coeff.T)
+        data = cp.asarray(applied, order="F", dtype=cp.float64)
+        data32 = data.astype(cp.float32, order="F")
+        n_rhs = data.shape[1]
+        norm2 = cp.sum(data * data, axis=0)
+        norm2 = cp.where(norm2 > 0, norm2, 1.0)
+
+        def residual(x, math_handle):
+            r = data.copy(order="F")
+            # The overlap is exactly symmetric, even in cuBLAS's transposed view.
+            blas.dgemm(
+                math_handle, 0, 0, n, n_rhs, n, minus, overlap.data.ptr, n, x.data.ptr, n, one, r.data.ptr, n
+            )
+            return r
+
+        combined = cp.zeros((m, n_rhs), dtype=cp.float64)
         for i in refined:
             overlap[idx, idx] = diagonal + penalties[i]
-            pre = factors[i]
-            q = pre(data32.copy(order="F")).astype(cp.float64, order="F")
-            for bits in (39, 47, 55, 63, None):
-                if bits is not None and solver._set_early_bits(handle, bits):
-                    raise AdjointUnavailable("fixed-point mantissa control unavailable")
-                r = residual(q, data, handle if bits is not None else solver._residual_handle)
-                q += pre(r.astype(cp.float32, order="F"))
-            projected_products[i] = targets.T @ q
-
-        combined = sum(x * a[:, None] for x, a in zip(projected_products, coeff, strict=True))
+            q = _checked_layer_solve(solver, factors[i], residual, data32, norm2)
+            combined += (targets.T @ q) * coeff[i, :, None]
         return AdjointProducts(
             combined,
             cp.asarray(leakage, dtype=cp.float32),
