@@ -56,7 +56,6 @@ class RefinementInfo:
     diagonal_repair: float = 0.0
     iterative_repair: bool = False
     krylov_steps: int = 0
-    used_adjoint: bool = False
 
 
 class ImcomWeightSolver:
@@ -157,12 +156,37 @@ class ImcomWeightSolver:
             factor, intermediate, lower=True, trans="T", check_finite=False, overwrite_b=True
         )
 
-    def _krylov_retry(self, matrix, targets, weights, residual, norm2, precondition):
-        """Keep the FP32 factor and certify the retry against the original system."""
+    def _form_residual(self, handle, matrix, targets, weights, residual):
+        n, m = targets.shape
+        residual[...] = targets
+        # The matrix is row-major and the RHS arrays are column-major.
+        self.blas.dgemm(
+            handle,
+            1,
+            0,
+            n,
+            m,
+            n,
+            self._minus64.ctypes.data,
+            matrix.data.ptr,
+            n,
+            weights.data.ptr,
+            n,
+            self._one64.ctypes.data,
+            residual.data.ptr,
+            n,
+        )
+
+    def _relative_residual(self, residual, norm2):
+        cp = self.cp
+        return float(cp.sqrt(cp.max(cp.sum(residual * residual, axis=0) / norm2)))
+
+    def _krylov_corrections(self, matrix, targets, weights, residual, norm2, precondition):
+        """Continue from the current weights and reuse the same FP32 factor."""
         cp = self.cp
         n, m = targets.shape
         handle = self._residual_handle
-        one, minus, zero = (a.ctypes.data for a in (self._one64, self._minus64, self._zero64))
+        one, zero = self._one64.ctypes.data, self._zero64.ctypes.data
         product = cp.empty_like(residual, order="F")
         previous = None
         direction = None
@@ -196,24 +220,8 @@ class ImcomWeightSolver:
             residual -= alpha * product
             previous = rz
             if step % 2 == 0 or step == self.max_krylov_steps:
-                product[...] = targets
-                self.blas.dgemm(
-                    handle,
-                    1,
-                    0,
-                    n,
-                    m,
-                    n,
-                    minus,
-                    matrix.data.ptr,
-                    n,
-                    weights.data.ptr,
-                    n,
-                    one,
-                    product.data.ptr,
-                    n,
-                )
-                error = float(cp.sqrt(cp.max(cp.sum(product * product, axis=0) / norm2)))
+                self._form_residual(handle, matrix, targets, weights, product)
+                error = self._relative_residual(product, norm2)
                 if error <= self.tolerance:
                     return step, error
         return 0, None
@@ -247,7 +255,7 @@ class ImcomWeightSolver:
         )
         matrix = overlap if overwrite else cp.array(overlap, dtype=cp.float64, order="C", copy=True)
         targets = cp.asfortranarray(targets, dtype=cp.float64)
-        n, m = targets.shape
+        n = len(targets)
         diagonal = cp.arange(n)
         matrix[diagonal, diagonal] += penalty
         if self._residual_handle is None:
@@ -280,27 +288,9 @@ class ImcomWeightSolver:
                     and self._set_early_bits(self._early_handle, _EARLY_MANTISSA_BITS[step]) == 0
                 ):
                     handle = self._early_handle
-                residual[...] = targets
-                # cuBLAS is column-major. The original matrix is row-major,
-                # therefore op(A)=A.T in this call, and both RHS arrays are F-order.
-                self.blas.dgemm(
-                    handle,
-                    1,
-                    0,
-                    n,
-                    m,
-                    n,
-                    self._minus64.ctypes.data,
-                    matrix.data.ptr,
-                    n,
-                    weights.data.ptr,
-                    n,
-                    self._one64.ctypes.data,
-                    residual.data.ptr,
-                    n,
-                )
+                self._form_residual(handle, matrix, targets, weights, residual)
                 if handle == self._residual_handle:
-                    error = float(cp.sqrt(cp.max(cp.sum(residual * residual, axis=0) / norm2)))
+                    error = self._relative_residual(residual, norm2)
                     if error <= self.tolerance:
                         return weights, RefinementInfo(step, error, False)
                     if not error < previous_error:
@@ -309,9 +299,10 @@ class ImcomWeightSolver:
                 if step < self.max_corrections:
                     weights += precondition(residual.astype(cp.float32, order="F"))
             if self.max_krylov_steps:
-                # The final ordinary check (or stagnation check) left the
-                # verified FP64 residual for the current weights in place.
-                extra, error = self._krylov_retry(matrix, targets, weights, residual, norm2, precondition)
+                # Continue refinement using the residual of the current weights.
+                extra, error = self._krylov_corrections(
+                    matrix, targets, weights, residual, norm2, precondition
+                )
                 if extra:
                     return weights, RefinementInfo(step, error, False, krylov_steps=extra)
         except cp.linalg.LinAlgError:

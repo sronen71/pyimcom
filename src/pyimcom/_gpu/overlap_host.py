@@ -84,11 +84,6 @@ def _table_packer():
     return pack
 
 
-def warmup_host_correlations():
-    """Compile the packer with unrelated data."""
-    _table_packer()(np.zeros((9, 16)), np.zeros((21, 21, 2), dtype=np.float32), 16, -4, 9, 6, 6)
-
-
 def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, window=None):
     """Return FP64 correlations as high/low pairs, with the usual zero margin.
 

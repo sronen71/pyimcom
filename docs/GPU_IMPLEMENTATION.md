@@ -56,36 +56,27 @@ product structure are retained. No translation-only dither assumption is made.
   `FLATPEN` adds the stock exposure-pair penalty on the device after assembly.
   Zero `FLATPEN` needs no additional GPU pass. The cache is not carried
   across blocks or jobs.
-- **Wide solves.** FP32 Cholesky factors supply preconditioners. Mixed-precision
-  iterative refinement applies corrections to the original system. The
-  explicit-weight path checks the FP64 residual, with a preconditioned Krylov
-  retry and direct FP64 CUDA Cholesky available when needed. If an overlap has
-  a sufficiently negative eigenvalue to break factorization, the GPU estimates
-  and checks the lowest eigenvalue and applies the stock diagonal repair.
-  Single-node Gaussian targets can use a full output-mode transform to
-  propose two short corrections. They pass the FP64 residual check on every
-  original target column before using those weights. If more corrections
-  are needed, they reuse the original factor. On the tuned CUDA path, large,
-  weakly regularized stamps go directly to a blocked FP64 Cholesky solve to
-  avoid the cost of repeated refinement. If the blocked factor has small
-  pivots, CUDA retries with native FP64 Cholesky. Closely spaced regularization
-  nodes use the tighter residual check for explicit weights. No target modes
-  are removed.
-- **Adjoint image application.** On stable multi-node stamps, the backend
-  estimates the small mixing tables from stationary energies and the
-  resolvent identity. It packs the initial weights and residuals of all nodes
-  into two shared work buffers. Because the shifted matrices are symmetric,
-  applying the weights to an input layer \(d\) can use
-  \(w_j^\mathsf{T}d=b^\mathsf{T}(A+\lambda_j I)^{-1}d\). The high-accuracy
-  work can then refine a small number of image-layer and exposure-indicator
-  columns rather than every output weight column. Every node with a nonzero
-  mixing coefficient uses a narrow solve that must meet the FP64 residual
-  tolerance. If factorization, contraction, a layer solve, or the mixing-table
-  checks fail, the stamp is solved with explicit GPU weights.
 - **Device transfers.** Memory-aware CUDA streams overlap assembly and solves.
   The GPU applies the weights and transfers the reduced stamp products, not
   all intermediate weights. The existing PyImcom code blends the finished
   products in host RAM and writes the output.
+
+## Solve selection
+
+Every path computes explicit weights. The backend chooses one primary solve
+before solving a shifted system. A rejected fast solve goes directly to native
+FP64 CUDA Cholesky on the same matrix, without trying other fast methods.
+
+| Shifted system | Primary solve | What it checks |
+|---|---|---|
+| Multiple nodes, or a single node ineligible for the mode solve | Mixed-precision refinement with an FP32 factor | FP64 residual on every target column. Close nodes use the tighter tolerance. Krylov corrections can continue from the current weights with the same factor. |
+| Large, weakly regularized single node on the tuned path | Blocked FP64 Cholesky | Factorization status and small pivots |
+| Other single nodes eligible for the mode solve | Gaussian mode corrections | FP64 residual on the full original target grid. No target modes are removed. |
+| No fixed-point FP64 math available | Native FP64 Cholesky | Factorization status |
+
+If a shifted matrix is indefinite, PyImcom's stock diagonal repair still
+applies. It uses the lowest eigenvalue of the original overlap, with a checked
+estimate or a dense computation.
 
 ## Where to read the code
 
@@ -99,9 +90,8 @@ The private implementation lives in [`src/pyimcom/_gpu`](../src/pyimcom/_gpu).
   of its overlap caches. The streams exchange events when the matrices are ready.
 - `projection.py` reprojects the PSFs. `overlap_host.py` and `overlap_cuda.py`
   build the FFT correlation tables and gather the selected native overlaps.
-- `refinement.py` and `modes.py` implement the numerical solves.
+- `refinement.py`, `modes.py`, and `direct.py` implement the numerical solves.
   `regularization.py` applies the stock node selection and matrix repair.
-  `adjoint.py` handles the fast multi-node application to image layers.
 
 ## Compatibility and validation
 
@@ -133,10 +123,30 @@ reference.
 
 | Matched patch | Stock Cholesky | CUDA Cholesky | Speedup |
 |---|---:|---:|---:|
-| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 11.64 s | 29.3× |
-| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 104.20–108.57 s | 108.6–113.2× |
+| OpenUniverse, 128 × 128, 6 detectors | 341.18 s | 12.02 s | 28.4× |
+| H158 block (21, 21), 512 × 512, 7 detectors | 11,795.53 s | 110.55–112.89 s | 104.5–106.7× |
 
-The H158 range is from two CUDA runs with the same configuration. Both
-resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
+The H158 range is from two CUDA runs with the same configuration. In the
+back-to-back check, the previous build took 112.73 s and the simplified build
+took 110.55 s. Both resolved image layers passed relative L2 ≤ \(10^{-6}\) on the full
 patch and separately in every represented detector-edge band. These are
 patch benchmarks, not timings of PyImcom's full FITS-to-FITS command.
+
+### Reproduce the matched H158 run
+
+The data loader, stock runner, and comparison command live in
+`spatial-transient-detection`. From this checkout, with those inputs available
+and PyImcom installed, run:
+
+```sh
+study=/path/to/spatial-transient-detection
+export PYTHONPATH="$study${PYTHONPATH:+:$PYTHONPATH}"
+config="$study/benchmarks/configs/roman_imcom_h158_block21_multikappa.json"
+output=/path/to/h158-results
+python -m benchmarks.roman_imcom cpu --config "$config" --output "$output"
+python scripts/benchmark_gpu.py gpu --fast-coadd --gpu-warmup --config "$config" --output "$output"
+python -m benchmarks.roman_imcom_compare --config "$config" --output "$output"
+```
+
+The runner warms the GPU with unrelated synthetic inputs before timing.
+The shipped backend chooses the FFT size automatically.

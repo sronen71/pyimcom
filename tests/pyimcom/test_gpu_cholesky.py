@@ -190,8 +190,8 @@ def test_gpu_gaussian_weights_converge_with_nearly_aligned_exposures(cuda):
     np.testing.assert_allclose(gpu.Sigma_map, cpu.Sigma_map, rtol=1e-6, atol=1e-7)
 
 
-def test_gpu_multi_node_checks_adjoint_convergence(cuda):
-    """The multi-node shortcut must not accept an unconverged layer solve."""
+def test_gpu_weak_multi_node_coadd_matches_stock(cuda):
+    """Preserve image accuracy on a nearly aligned, weakly regularized scene."""
     options = dict(stamp_width=16, dither=0.02, limits=(0.0, 1000.0))
     kappac = [1e-6, 1e-5, 1e-4]
     cpu = _block("Cholesky", kappac, 1, **options)
@@ -200,8 +200,8 @@ def test_gpu_multi_node_checks_adjoint_convergence(cuda):
         assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 1e-6
 
 
-def test_gpu_adjoint_checks_contributions_with_small_estimated_changes(cuda):
-    """The old skip heuristic missed real error with standard noise and leakage limits."""
+def test_gpu_multi_node_coadd_with_narrow_target_matches_stock(cuda):
+    """Preserve a scene that exceeded the image tolerance with approximate weights."""
     kappac = [2e-4, 2e-3, 2e-2]
     cpu = _block("Cholesky", kappac, 1, target_sigma=1.05)
     gpu = _block("GPUCholesky", kappac, 1, target_sigma=1.05)
@@ -216,65 +216,6 @@ def test_gpu_close_regularization_nodes_keep_image_accuracy(cuda):
     cpu = _block("Cholesky", kappac, 1, **options).out_map[0].astype(np.float64)
     gpu = _block("GPUCholesky", kappac, 1, **options).out_map[0].astype(np.float64)
     assert np.all(np.linalg.norm(gpu - cpu, axis=(1, 2)) <= 1e-6 * np.linalg.norm(cpu, axis=(1, 2)))
-
-
-def test_unconverged_adjoint_layer_solve_is_rejected():
-    """Check the residual of the returned iterate, including the last correction."""
-    from pyimcom._gpu.adjoint import AdjointUnavailable, _checked_layer_solve
-
-    solver = SimpleNamespace(
-        cp=np,
-        _early_handle=object(),
-        _residual_handle=object(),
-        _set_early_bits=lambda *_: 0,
-        max_corrections=5,
-        tolerance=1e-12,
-    )
-    data = np.array([[1.0, 0.0], [2.0, 0.0]])
-    norm2 = np.array([5.0, 1.0])
-
-    def residual(q, _handle):
-        return data - 2 * q
-
-    good = _checked_layer_solve(solver, lambda r: r / 2, residual, data.astype(np.float32), norm2)
-    np.testing.assert_array_equal(good, data / 2)
-    with pytest.raises(AdjointUnavailable, match="FP64 residual tolerance"):
-        _checked_layer_solve(solver, lambda r: r / 10, residual, data.astype(np.float32), norm2)
-
-
-def test_gpu_adjoint_solves_every_nonzero_node(cuda, monkeypatch):
-    """A small nonzero coefficient contributes checked products, unlike a zero one."""
-    from pyimcom._gpu import adjoint
-    from pyimcom._gpu.modes import PanelImcomWeightSolver
-
-    cp = cuda
-    n, m = 32, 9
-    rng = np.random.default_rng(531)
-    targets = rng.uniform(0.1, 1.0, (n, m))
-    data = rng.normal(size=(n, 3))
-    kappac = np.array([1e-4, 1e-3, 1e-2])
-    coefficients = np.tile([0.998, 0.002, 0.0], (m, 1))
-    monkeypatch.setattr(
-        adjoint, "select_reduced_nodes", lambda *_: (coefficients, np.ones(m), np.ones(m), np.ones(m))
-    )
-
-    with PanelImcomWeightSolver(tolerance=1e-12, max_corrections=5) as solver:
-        if solver._early_handle is None:
-            pytest.skip("requires fixed-point cuBLAS")
-        result = adjoint.solve_adjoint_products(
-            solver,
-            cp.eye(n),
-            cp.asarray(targets),
-            data,
-            c=1.0,
-            kappac=kappac,
-            leakage_limit=1e-6,
-            noise_limit=0.5,
-            select=None,
-        )
-    assert result.refined_nodes == (0, 1)
-    expected = (targets.T @ data) * (coefficients @ (1.0 / (1.0 + kappac)))[:, None]
-    np.testing.assert_allclose(result.values.get(), expected, rtol=1e-10, atol=1e-10)
 
 
 def test_gpu_save_full_stamp_weights_without_visualization(cuda):
@@ -355,6 +296,45 @@ def test_gpu_fp64_blocked_solve_with_partial_panel(cuda, monkeypatch):
     assert info.used_direct
     np.testing.assert_allclose(actual.get(), expected.get(), rtol=1e-10, atol=1e-10)
     np.testing.assert_array_equal(overlap.get(), original.get())
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["ordinary", "blocked-eligible-size"])
+def test_gpu_rejected_gaussian_modes_use_native_cholesky_once(cuda, monkeypatch, large):
+    """A rejected mode solve must not try another fast solver."""
+    from pyimcom._gpu import modes
+    from pyimcom._gpu.direct import FP64_PANEL
+    from pyimcom._gpu.modes import GaussianImcomWeightSolver
+    from pyimcom._gpu.refinement import ImcomWeightSolver
+
+    cp = cuda
+    penalty = 1e-3
+    n = 2 * FP64_PANEL if large else 32
+    overlap = cp.eye(n)
+    targets = cp.ones((n, 9), order="F")
+
+    def unexpected_fast_solve(*args, **kwargs):
+        pytest.fail("a rejected mode solve attempted another fast path")
+
+    with GaussianImcomWeightSolver(3, 1.2, (9, 9), fast_modes=True) as solver:
+        if solver._early_handle is None:
+            pytest.skip("requires fixed-point cuBLAS")
+        monkeypatch.setattr(solver, "_mode_solve", lambda *a, **kw: (None, None))
+        monkeypatch.setattr(modes, "blocked_cholesky_solve", unexpected_fast_solve)
+        monkeypatch.setattr(ImcomWeightSolver, "solve", unexpected_fast_solve)
+        calls = []
+        direct = solver._direct
+
+        def native(matrix, rhs):
+            calls.append(1)
+            return direct(matrix, rhs)
+
+        monkeypatch.setattr(solver, "_direct", native)
+        actual, info = solver.solve(overlap, targets, penalty, overwrite_overlap=True)
+
+    assert len(calls) == 1
+    assert info.used_direct
+    np.testing.assert_allclose(actual.get(), 1 / (1 + penalty), atol=3e-15)
+    np.testing.assert_array_equal(overlap.get(), np.eye(n))
 
 
 def test_gpu_blocked_solve_retries_small_pivots(cuda, monkeypatch):

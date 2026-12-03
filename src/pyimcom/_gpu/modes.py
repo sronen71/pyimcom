@@ -395,8 +395,8 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
 
     All modes receive the initial solve and the complete inverse transform.
     The Gaussian basis only schedules corrections. It does not truncate the
-    target PSF, input geometry, or system. On failure, use the ordinary
-    refinement path on the original matrices.
+    target PSF, input geometry, or system. A rejected solve uses native FP64
+    Cholesky on the same shifted matrix.
     """
 
     def __init__(
@@ -492,16 +492,10 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                         last_product_columns=128 if split and step == 1 else None,
                     )
                 except blas.CUBLASError as exc:
-                    if exc.status != 15:  # CUBLAS_STATUS_NOT_SUPPORTED
-                        raise
-                    self._integer_dots = False
-                    packed = None
-                    if split:
-                        weights = weights.astype(cp.float64, order="F")
-                        for update in updates:
-                            weights[:, : update.shape[1]] += update
-                        split = False
-            if packed is None:
+                    if exc.status == 15:  # CUBLAS_STATUS_NOT_SUPPORTED
+                        self._integer_dots = False
+                    raise
+            else:
                 if self._set_early_bits(early, bits) != 0:
                     return None, None
                 residual = modes[:, :m].copy(order="F")
@@ -647,19 +641,14 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         original_diagonal = matrix[diagonal, diagonal]
         tiled = self.fast_modes and self._blocked_direct and len(matrix) >= 2 * FP64_PANEL
         diagonal_scale = float(cp.max(cp.abs(original_diagonal))) if tiled else 0.0
-        direct_first = tiled and penalty <= _SMALL_SHIFT * diagonal_scale
+        use_blocked = tiled and penalty <= _SMALL_SHIFT * diagonal_scale
         matrix[diagonal, diagonal] = original_diagonal + penalty
         targets = cp.asfortranarray(targets, dtype=cp.float64)
         try:
-            if not direct_first:
-                try:
-                    weights, info = self._mode_solve(matrix, targets, targets_ready=targets_ready)
-                    if weights is not None:
-                        return weights, info
-                except (self.blas.CUBLASError, cusolver.CUSOLVERError):
-                    pass
-            if tiled:
-                try:
+            # Choose one fast path up front. A failed mode solve does not
+            # restart refinement or try the blocked factorization.
+            try:
+                if use_blocked:
                     weights = blocked_cholesky_solve(
                         self,
                         matrix,
@@ -668,19 +657,20 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                         targets_ready=targets_ready,
                     )
                     return weights, RefinementInfo(0, None, True)
-                except (
-                    self.blas.CUBLASError,
-                    cusolver.CUSOLVERError,
-                    cp.cuda.memory.OutOfMemoryError,
-                    cp.linalg.LinAlgError,
-                ):
-                    # Retry the stock GPU factor before deciding that A needs repair.
-                    if targets_ready is not None:
-                        cp.cuda.get_current_stream().wait_event(targets_ready)
-                    return self._direct(matrix, targets), RefinementInfo(0, None, True)
+                else:
+                    weights, info = self._mode_solve(matrix, targets, targets_ready=targets_ready)
+                    if weights is not None:
+                        return weights, info
+            except (
+                self.blas.CUBLASError,
+                cusolver.CUSOLVERError,
+                cp.cuda.memory.OutOfMemoryError,
+                cp.linalg.LinAlgError,
+            ):
+                pass
+            if targets_ready is not None:
+                cp.cuda.get_current_stream().wait_event(targets_ready)
+            return self._direct(matrix, targets), RefinementInfo(0, None, True)
         finally:
             if overwrite:
                 matrix[diagonal, diagonal] = original_diagonal
-        if targets_ready is not None:
-            cp.cuda.get_current_stream().wait_event(targets_ready)
-        return super().solve(overlap, targets, penalty)

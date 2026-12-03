@@ -9,12 +9,9 @@ from time import perf_counter
 
 import numpy as np
 
-from .adjoint import joint_rhs_kernel, stationarity_kernel
 from .modes import GaussianImcomWeightSolver, PanelImcomWeightSolver
 from .overlap_atlas import OverlapAtlas
-from .overlap_cuda import correlation_fft_size
-from .overlap_host import warmup_host_correlations
-from .projection import OrderedPsfProjection, PsfGroup, PsfSource
+from .projection import OrderedPsfProjection
 from .refinement import TUNED_CUBLAS_VERSION
 
 
@@ -95,12 +92,10 @@ def run_gpu(
     render,
     collect,
     finish=None,
-    fft_grid=None,
     projection=None,
     max_solve_streams=None,
     axis_scale=None,
     output_columns=None,
-    adjoint_inputs=None,
 ):
     """Pipeline overlap assembly, solves, and downloads in output-stamp order.
 
@@ -172,9 +167,7 @@ def run_gpu(
         def products(self, stamp, prepared, columns):
             with self.stream, cp.cuda.using_allocator(pool.malloc):
                 start = perf_counter()
-                weights, info = atlas.weights(
-                    stamp, prepared, solver=self.solver, adjoint_inputs=adjoint_inputs
-                )
+                weights, info = atlas.weights(prepared, solver=self.solver)
                 e = self.stream.record() if atlas.profile else None
                 if columns is None:
                     products = render(stamp, weights, cp)
@@ -211,8 +204,6 @@ def run_gpu(
     )
     specs = {key: groups[key] for key in keys}
     version = cublas.getVersion(cp.cuda.device.get_cublas_handle())
-    if version != TUNED_CUBLAS_VERSION or not separated_nodes:
-        adjoint_inputs = None
     memory = cp.cuda.Device().mem_info[0]
     largest = max(
         sum(len(tiles[k][0]) if rows is None else len(rows) for k, rows in selections)
@@ -229,7 +220,8 @@ def run_gpu(
         else:
             projection.extend(specs)
         fft_workers = _host_fft_workers()
-        if adjoint_inputs is not None:
+        if fast and separated_nodes and version == TUNED_CUBLAS_VERSION:
+            # Leave a core for node selection and feeding the solve lanes.
             fft_workers = max(0, fft_workers - 1)
         atlas = OverlapAtlas(
             cp,
@@ -245,7 +237,6 @@ def run_gpu(
             cache,
             leakage_limit=leakage_limit,
             noise_limit=noise_limit,
-            fft_grid=fft_grid,
             host_workers=fft_workers,
         )
         if atlas.host:
@@ -358,8 +349,6 @@ def run_gpu(
             for name, a, b in atlas.events:
                 stages[name] += cp.cuda.get_elapsed_time(a, b) / 1000
             stats["cuda_event_stage_seconds"] = dict(stages)
-        stats["adjoint_rejections"] = dict(atlas.adjoint_rejections)
-        stats["adjoint_refinements_by_node"] = [atlas.adjoint_refinements[i] for i in range(len(kappac))]
     lanes.clear()
     atlas = None
     cp.fft.config.get_plan_cache().clear()
@@ -386,114 +375,3 @@ def finish_download(download):
     host, ready, _device = download
     ready.synchronize()
     return host
-
-
-def pinned_to_host(cp, arrays):
-    return finish_download(enqueue_download(cp, arrays))
-
-
-def warmup_gpu(
-    ps,
-    *,
-    width,
-    sigma,
-    kappac,
-    leakage_limit,
-    noise_limit,
-    widths,
-    workers,
-    certify,
-    stationary,
-    cache,
-    input_layers=2,
-    fft_grid=None,
-    max_solve_streams=None,
-):
-    """Exercise the GPU pipeline on unrelated synthetic inputs, then discard them."""
-    import cupy as cp
-    from astropy.wcs import WCS
-
-    from pyimcom.coadd import OutStamp
-
-    from .coadd_cuda import exposure_products
-
-    if fft_grid is None:
-        fft_grid = correlation_fft_size(ps.PSFGrp.nsamp, int(ps.PSFOvl.nc))
-    if _host_fft_workers():
-        warmup_host_correlations()
-    if stationary and not certify and len(kappac) > 1:
-        stationarity_kernel(cp).compile()
-        dummy = cp.zeros(1, dtype=cp.float64)
-        joint_rhs_kernel(cp)(dummy, dummy, dummy, np.int64(1), size=1)
-
-    out = WCS(naxis=2)
-    out.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-    out.wcs.crpix, out.wcs.crval = [1.0, 1.0], [47.0, -12.0]
-    out.wcs.cdelt = np.array([-0.04, 0.04]) / 3600
-    native = out.deepcopy()
-    native.wcs.cdelt *= ps.PSFGrp.oversamp * ps.PSFGrp.dscale
-    native.wcs.pc = [[0.8, -0.6], [0.6, 0.8]]
-
-    model_axis = np.arange(-4 * ps.PSFGrp.oversamp, 4 * ps.PSFGrp.oversamp + 1)
-    model = np.exp(
-        -0.5 * (model_axis[:, None] ** 2 + (model_axis[None, :] - 0.4) ** 2) / (1.2 * ps.PSFGrp.oversamp) ** 2
-    )
-    model /= model.sum()
-    sources = {0: PsfSource(native, lambda _world, _wcs: model)}
-    groups = {key: PsfGroup(out, np.array([float(key * width), 0.0]), sources) for key in range(2)}
-    rng = np.random.default_rng(918755)
-    tiles = {
-        key: (rng.uniform(-width, width, size=(size, 2)), anchor, np.zeros(size, dtype=np.int32))
-        for key, (size, anchor) in enumerate(((433, 0), (457, 1), (307, 0)))
-    }
-    axis = np.arange(width) - (width - 1) / 2
-    y, x = np.meshgrid(axis, axis, indexing="ij")
-    positions = np.column_stack((x.ravel(), y.ravel()))
-    shared = [(0, None), (1, None)]
-    geometry = [(shared, positions), (shared, positions + 1.0), ([(2, None)], positions)]
-    sample_sigma = sigma / ps.PSFGrp.dscale
-    target = ps.OutPSF.psf_gaussian(ps.PSFGrp.nsamp, sample_sigma, sample_sigma)
-    spectrum = np.fft.rfft2(target, s=(ps.PSFGrp.nfft,) * 2, axes=(-2, -1))
-    c = float(np.square(target).sum())
-    synthetic_taper = np.ones((width, 1), dtype=np.float64)
-    OutStamp.trapezoid(synthetic_taper, int(width >= 4), do_sides="BT")
-
-    def render(_stamp, arrays, cp):
-        weights, leakage, noise, penalty = arrays
-        if stationary:
-            n = weights.shape[1]
-            data = cp.zeros((input_layers, n), dtype=cp.float32)
-            segments = cp.asarray([[0, n]], dtype=cp.int32)
-            taper = cp.asarray(synthetic_taper.ravel())
-            weights = exposure_products(cp, weights, data, segments, taper, width)
-        pinned_to_host(cp, dict(T=weights, leakage=leakage, noise=noise, kappa=penalty))
-
-    def drain(solved):
-        for _ in solved:
-            pass
-
-    run_gpu(
-        range(len(geometry)),
-        geometry,
-        groups,
-        tiles,
-        ps=ps,
-        target=spectrum,
-        c=c,
-        kappac=kappac,
-        leakage_limit=leakage_limit,
-        noise_limit=noise_limit,
-        width=width,
-        sigma=sigma,
-        widths=widths,
-        workers=workers,
-        certify=certify,
-        stationary=stationary,
-        cache=cache,
-        render=render,
-        collect=drain,
-        fft_grid=fft_grid,
-        max_solve_streams=max_solve_streams,
-        axis_scale=np.sqrt(synthetic_taper.ravel()) if stationary else None,
-    )
-    return fft_grid

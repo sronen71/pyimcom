@@ -15,7 +15,6 @@ from time import perf_counter
 import numpy as np
 from scipy.fft import irfft2, rfft2
 
-from .adjoint import AdjointUnavailable, solve_adjoint_products
 from .overlap_cuda import (
     NativePairCache,
     PackedOverlapTables,
@@ -24,7 +23,6 @@ from .overlap_cuda import (
     overlap_kernels,
 )
 from .overlap_host import HostCorrelationPrep, correlation_indices, native_correlation_windows
-from .refinement import RefinementInfo
 from .regularization import solve_regularization_nodes, solve_single_node
 
 
@@ -87,7 +85,6 @@ class OverlapAtlas:
         *,
         leakage_limit,
         noise_limit,
-        fft_grid=None,
         host_workers=0,
     ):
         self.cp = cp
@@ -110,8 +107,6 @@ class OverlapAtlas:
         self.projected_groups = self.correlation_planes = self.interpolated_entries = 0
         self.profile = bool(os.environ.get("IMCOM_PROFILE"))
         self.events = []
-        self.adjoint_rejections = Counter()
-        self.adjoint_refinements = Counter()
         self.assemble_host_seconds = self.gram_host_seconds = 0.0
         self.nc, self.scale = np.int32(ps.PSFOvl.nc), np.float64(ps.PSFGrp.dscale)
         self.c, self.kappac = c, kappac
@@ -130,9 +125,7 @@ class OverlapAtlas:
         )
         self.native = NativePairCache(cp, pair_kernel, self.tiles, (rows for rows, _ in geometry), cache)
         psf_width = ps.PSFGrp.nsamp
-        nfft = correlation_fft_size(psf_width, int(self.nc)) if fft_grid is None else fft_grid
-        if nfft % 2 or nfft < psf_width + int(self.nc):
-            raise ValueError("correlation grid does not cover the required lags")
+        nfft = correlation_fft_size(psf_width, int(self.nc))
         self.pack = PackedOverlapTables(cp, nfft, int(self.nc))
         stamp_anchors = [self.anchors(selected) for selected, _ in geometry]
         self.group_sizes = {k: len(v.sources) for k, v in groups.items()}
@@ -337,8 +330,8 @@ class OverlapAtlas:
         self.assemble_host_seconds += perf_counter() - start
         return gram, rhs, ready, end_gram
 
-    def weights(self, stamp, prepared, *, solver, adjoint_inputs=None):
-        """Consume the overlaps on a solve stream, returning products or explicit weights."""
+    def weights(self, prepared, *, solver):
+        """Consume overlaps on a solve stream and return explicit weights."""
         cp = self.cp
         gram, rhs, ready, gram_ready = prepared
         cp.cuda.get_current_stream().wait_event(gram_ready)
@@ -350,44 +343,16 @@ class OverlapAtlas:
                     cp.empty(0, dtype=cp.float32) for _ in range(3)
                 )
                 return values, ()
-            values = None
-            if adjoint_inputs is not None and not getattr(solver, "adjoint_disabled", False):
-                try:
-                    values = solve_adjoint_products(
-                        solver,
-                        gram,
-                        rhs.T,
-                        adjoint_inputs(stamp),
-                        c=self.c,
-                        kappac=self.kappac,
-                        leakage_limit=self.leakage_limit,
-                        noise_limit=self.noise_limit,
-                        select=self.select_weights,
-                    )
-                    self.adjoint_refinements.update(values.refined_nodes)
-                    info = tuple(RefinementInfo(1, None, False, used_adjoint=True) for _ in self.kappac)
-                except (
-                    AdjointUnavailable,
-                    cp.linalg.LinAlgError,
-                    cp.cuda.memory.OutOfMemoryError,
-                    solver.blas.CUBLASError,
-                ) as exc:
-                    # Repeated speculation is not useful after the numerical
-                    # fast-path checks have failed. Keep the original solve.
-                    solver.adjoint_disabled = True
-                    reason = str(exc) if isinstance(exc, AdjointUnavailable) else type(exc).__name__
-                    self.adjoint_rejections[reason] += 1
-            if values is None:
-                values, info = solve_regularization_nodes(
-                    solver,
-                    gram,
-                    rhs.T,
-                    c=self.c,
-                    kappac=self.kappac,
-                    leakage_limit=self.leakage_limit,
-                    noise_limit=self.noise_limit,
-                    select=self.select_weights,
-                )
+            values, info = solve_regularization_nodes(
+                solver,
+                gram,
+                rhs.T,
+                c=self.c,
+                kappac=self.kappac,
+                leakage_limit=self.leakage_limit,
+                noise_limit=self.noise_limit,
+                select=self.select_weights,
+            )
             if self.profile:
                 self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
             return values, info

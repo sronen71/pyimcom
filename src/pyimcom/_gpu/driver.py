@@ -223,36 +223,17 @@ def _input_layers(stamp):
     )
 
 
-def _adjoint_inputs(stamp):
-    n_exp = stamp.blk.n_inimage
-    data = _input_layers(stamp)
-    columns = np.zeros((data.shape[1], n_exp + len(data)), dtype=np.float64, order="F")
-    columns[:, n_exp:] = data.T
-    for row in _input_segments(stamp):
-        for e, (lo, hi) in enumerate(zip(row[:-1], row[1:], strict=True)):
-            columns[lo:hi, e] = 1
-    return columns
-
-
 def _render(taper, stamp, values, cp, *, columns=None):
-    from .adjoint import AdjointProducts
     from .coadd_cuda import exposure_products
     from .pipeline import enqueue_download
 
     side = stamp.blk.cfg.n2f
     fade = cp.asarray(taper)
-    if isinstance(values, AdjointProducts):
-        ids = cp.arange(side**2) if columns is None else columns
-        products = cp.ascontiguousarray(values.values * (fade[ids // side] * fade[ids % side])[:, None])
-        leakage, noise, penalty = values.leakage, values.noise, values.penalty
-        name = "adjoint"
-    else:
-        weights, leakage, noise, penalty = values
-        segments = cp.asarray(_input_segments(stamp), dtype=cp.int32)
-        products = exposure_products(
-            cp, weights, cp.asarray(_input_layers(stamp)), segments, fade, side, columns=columns
-        )
-        name = "products"
+    weights, leakage, noise, penalty = values
+    segments = cp.asarray(_input_segments(stamp), dtype=cp.int32)
+    products = exposure_products(
+        cp, weights, cp.asarray(_input_layers(stamp)), segments, fade, side, columns=columns
+    )
     if columns is not None:
 
         def expand(value):
@@ -261,7 +242,7 @@ def _render(taper, stamp, values, cp, *, columns=None):
             return full
 
         products, leakage, noise, penalty = map(expand, (products, leakage, noise, penalty))
-    return enqueue_download(cp, {name: products, "UC": leakage, "Sigma": noise, "kappa": penalty})
+    return enqueue_download(cp, {"products": products, "UC": leakage, "Sigma": noise, "kappa": penalty})
 
 
 def _finish(stamp, download):
@@ -281,12 +262,8 @@ def _finish(stamp, download):
         stamp.outimage = np.zeros((1, stamp.blk.cfg.n_inframe, side, side), dtype=np.float32)
     else:
         maps = finish_download(download)
-        if "adjoint" in maps:
-            data = maps["adjoint"]
-            weights, image = data[:, :n_exp], data[:, n_exp:]
-        else:
-            products = maps["products"]
-            weights, image = products[:, :, 0], products[:, :, 1:].sum(axis=1)
+        products = maps["products"]
+        weights, image = products[:, :, 0], products[:, :, 1:].sum(axis=1)
         stamp.Tsum_stamp = weights.sum(axis=0, keepdims=True) / stamp.blk.cfg.n2**2
         stamp.Tsum_inpix = weights.sum(axis=1).reshape(shape)
         norm = np.abs(weights).sum(axis=1)
@@ -299,7 +276,7 @@ def _finish(stamp, download):
     return stamp
 
 
-def run_block(block, stamp_keys, consume, *, output_columns=None, projection=None, fft_grid=None):
+def run_block(block, stamp_keys, consume, *, output_columns=None, projection=None):
     """Process a stamp sequence in the normal PyImcom accumulation order."""
     from .. import psfutil as ps
     from ..coadd import OutStamp
@@ -351,7 +328,5 @@ def run_block(block, stamp_keys, consume, *, output_columns=None, projection=Non
             axis_scale=np.sqrt(taper) if gaussian else None,
             output_columns=output_columns,
             projection=projection,
-            fft_grid=fft_grid,
-            adjoint_inputs=_adjoint_inputs if len(cfg.kappaC_arr) > 1 else None,
         )
     return stats

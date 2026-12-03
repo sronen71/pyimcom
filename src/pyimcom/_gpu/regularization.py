@@ -36,7 +36,7 @@ def _select_weights(cp, weights, targets, c, kappac, leakage_limit, noise_limit,
     host = table.get()
     d = host[:n_nodes].T
     noise = host[n_nodes:].reshape(n_nodes, n_nodes, n_out).transpose(2, 0, 1)
-    coefficients, uc, sigma, selected = select_reduced_nodes(
+    coefficients, uc, sigma, selected = _select_reduced_nodes(
         d, noise, c, kappac, leakage_limit, noise_limit, select
     )
     coefficients = cp.asarray(coefficients.T.copy())
@@ -52,8 +52,8 @@ def _select_weights(cp, weights, targets, c, kappac, leakage_limit, noise_limit,
     )
 
 
-def select_reduced_nodes(d, noise, c, kappac, leakage_limit, noise_limit, select):
-    """Apply the same stock small system to either explicit or adjoint data."""
+def _select_reduced_nodes(d, noise, c, kappac, leakage_limit, noise_limit, select):
+    """Apply the stock reduced-basis selector to the weight dot products."""
     n_out, n_nodes = d.shape
     e = np.empty_like(noise)
     # Match CholKernel._call_multi_kappa, including its unshifted node
