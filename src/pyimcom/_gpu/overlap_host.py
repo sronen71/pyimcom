@@ -84,7 +84,7 @@ def _table_packer():
     return pack
 
 
-def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, window=None):
+def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, window):
     """Return FP64 correlations as high/low pairs, with the usual zero margin.
 
     Input spectra are contiguous in the first inverse-transform direction.
@@ -92,7 +92,7 @@ def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, win
     """
     pack = _table_packer()
     width = 2 * halfwidth + 13
-    y0, y1, x0, x1 = (0, width, 0, width) if window is None else window
+    y0, y1, x0, x1 = window
     out = allocate((len(pairs), y1 - y0, x1 - x0, 2), np.float32)
     out.fill(0)
     tables = out.view(np.uint64).reshape(out.shape[:3])
@@ -121,10 +121,11 @@ def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, win
 class HostCorrelationPrep:
     """Look ahead in stamp order and offer tables without blocking the GPU."""
 
-    def __init__(
-        self, projection, stamp_anchors, sizes, target, period, halfwidth, allocate, workers, windows=None
-    ):
-        self.projection, self.sizes, self.allocate = projection, sizes, allocate
+    def __init__(self, projection, stamp_anchors, sizes, fft, workers, windows):
+        from cupyx import empty_pinned
+
+        target, period, halfwidth = fft
+        self.projection, self.sizes, self.allocate = projection, sizes, empty_pinned
         self.period, self.halfwidth, self.workers = period, halfwidth, workers
         self.frames = tuple(keys for keys, _ in groupby(a for a in stamp_anchors if a))
         self.remaining = Counter(a for frame in self.frames for a in frame)
@@ -137,19 +138,20 @@ class HostCorrelationPrep:
         self.lookahead = Semaphore(workers + 4)
         self.pending_bytes = 0
         self.max_pending_bytes = 2**31
-        self.windows = {} if windows is None else windows
+        self.windows = windows
         self.full_window = (0, 2 * halfwidth + 13, 0, 2 * halfwidth + 13)
         self.used = self.missed = 0
 
     def __enter__(self):
         with ExitStack() as stack:
-            self.forward_pool = ThreadPoolExecutor(max_workers=2)
-            stack.callback(self.forward_pool.shutdown, cancel_futures=True)
-            self.table_pool = ThreadPoolExecutor(max_workers=self.workers)
-            stack.callback(self.table_pool.shutdown, cancel_futures=True)
-            scheduler = ThreadPoolExecutor(max_workers=1)
-            stack.callback(scheduler.shutdown, cancel_futures=True)
-            self.controller = scheduler.submit(self._plan)
+
+            def executor(workers):
+                pool = ThreadPoolExecutor(max_workers=workers)
+                stack.callback(pool.shutdown, cancel_futures=True)
+                return pool
+
+            self.forward_pool, self.table_pool = executor(2), executor(self.workers)
+            self.controller = executor(1).submit(self._plan)
             self.stack = stack.pop_all()
         return self
 

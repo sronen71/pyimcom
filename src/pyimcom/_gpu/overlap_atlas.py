@@ -7,7 +7,7 @@ the recorded events before using the Gram matrix and target overlaps.
 
 import os
 from collections import Counter, deque
-from functools import cache
+from functools import cache, partial
 from itertools import combinations_with_replacement
 from pathlib import Path
 from time import perf_counter
@@ -69,25 +69,10 @@ def _overlap_cache_plan(stamp_anchors, group_sizes, nfft, table_width):
 class OverlapAtlas:
     """A rolling cache of projected groups, correlation planes and native Gram tiles."""
 
-    def __init__(
-        self,
-        cp,
-        ps,
-        groups,
-        tiles,
-        geometry,
-        projection,
-        target,
-        c,
-        kappac,
-        width,
-        cache,
-        *,
-        leakage_limit,
-        noise_limit,
-        host_workers=0,
-    ):
+    def __init__(self, cp, ps, inputs, projection, target, width, cache, node_options, host_workers):
         self.cp = cp
+        groups, tiles, geometry = inputs
+        c, kappac = node_options["c"], node_options["kappac"]
         local = {}
         for key, spec in groups.items():
             ids = list(spec.sources)
@@ -109,16 +94,16 @@ class OverlapAtlas:
         self.events = []
         self.assemble_host_seconds = self.gram_host_seconds = 0.0
         self.nc, self.scale = np.int32(ps.PSFOvl.nc), np.float64(ps.PSFGrp.dscale)
-        self.c, self.kappac = c, kappac
+        self.c = c
         self.penalty = c * float(kappac[0])
         self.flat_penalty = np.float64(ps.PSFOvl.flat_penalty)
         if self.flat_penalty:
             self.group_exposures = {key: tuple(spec.sources) for key, spec in groups.items()}
-        self.leakage_limit, self.noise_limit = leakage_limit, noise_limit
+        self.solve_many = None
         if len(kappac) > 1:
             from ..lakernel import build_reduced_T_wrap
 
-            self.select_weights = build_reduced_T_wrap
+            self.solve_many = partial(solve_regularization_nodes, select=build_reduced_T_wrap, **node_options)
         routine_path = Path(ps.__file__).with_name("routine.py")
         self.gram_kernel, self.cached_gram, self.cross_kernel, pair_kernel = overlap_kernels(
             cp, routine_path, width, self.scale
@@ -145,18 +130,9 @@ class OverlapAtlas:
             self.target = cp.asarray(spectrum)
         self.host = None
         if host_workers:
-            from cupyx import empty_pinned
-
+            fft = spectrum, nfft, int(self.nc)
             self.host = HostCorrelationPrep(
-                projection,
-                stamp_anchors,
-                self.group_sizes,
-                spectrum,
-                nfft,
-                int(self.nc),
-                empty_pinned,
-                host_workers,
-                self.windows,
+                projection, stamp_anchors, self.group_sizes, fft, host_workers, self.windows
             )
 
     def anchors(self, selections):
@@ -182,7 +158,7 @@ class OverlapAtlas:
             self.gpu_spectrum_groups += 1
         return self.groups[key]
 
-    def _new_tables(self, planes, windows, key):
+    def _new_tables(self, planes, key):
         if self.host:
             values = self.host.take(key)
             if values is not None:
@@ -195,15 +171,10 @@ class OverlapAtlas:
         y0, y1, x0, x1 = window
         a_stride = a.strides[0]
         tables = self.cp.empty((len(pairs), y1 - y0, x1 - x0), dtype=self.cp.uint64)
-        windows.extend([window] * len(pairs))
+        a0, b0, dest = a.data.ptr, b.data.ptr, tables.data.ptr
+        plane_stride = tables.strides[0]
         for k, (i, j) in enumerate(pairs):
-            planes.append(
-                (
-                    a.data.ptr + i * a_stride,
-                    b.data.ptr + j * a_stride,
-                    tables.data.ptr + k * tables.strides[0],
-                )
-            )
+            planes.append((a0 + i * a_stride, b0 + j * a_stride, dest + k * plane_stride, *window))
         return tables
 
     def _activate(self, anchors):
@@ -223,17 +194,17 @@ class OverlapAtlas:
         lookup = np.empty((npsf, npsf, 2), dtype=np.uint64)
         offsets = {}
         cross = np.empty(npsf, dtype=np.uint64)
-        planes, windows = [], []
+        planes = []
         for i, a in enumerate(anchors):
             offsets[a] = ends[i]
             if a not in self.cross:
-                self.cross[a] = self._new_tables(planes, windows, (a, None))
+                self.cross[a] = self._new_tables(planes, (a, None))
             v = self.cross[a]
             cross[ends[i] : ends[i + 1]] = v.data.ptr + np.arange(len(v), dtype=np.uint64) * v.strides[0]
             for j, b in enumerate(anchors[i:], i):
                 pair = a, b
                 if pair not in self.pairs:
-                    v = self._new_tables(planes, windows, pair)
+                    v = self._new_tables(planes, pair)
                     y0, _, x0, _ = self.windows[pair]
                     self.pairs[pair] = v, native_table_descriptors(v, y0, x0)
                 _, descriptors = self.pairs[pair]
@@ -244,7 +215,7 @@ class OverlapAtlas:
                     lookup[ends[i] : ends[i + 1], ends[j] : ends[j + 1]] = descriptors.reshape(
                         self.group_sizes[a], self.group_sizes[b], 2
                     )
-        self.pack(planes, windows)
+        self.pack(planes)
         self.correlation_planes += len(planes)
         if self.flat_penalty:
             # Stock PSFOvl normalizes by the full projected group sizes, not
@@ -254,8 +225,9 @@ class OverlapAtlas:
             exposure = np.fromiter(
                 (e for anchor in anchors for e in self.group_exposures[anchor]), np.int32, count=npsf
             )
-            self.flat_terms = cp.asarray(exposure), cp.asarray(
-                self.flat_penalty / np.sqrt(np.multiply.outer(counts, counts))
+            self.flat_terms = (
+                cp.asarray(exposure),
+                cp.asarray(self.flat_penalty / np.sqrt(np.multiply.outer(counts, counts))),
             )
         self.active_key = anchors
         self.active = cp.asarray(lookup[np.triu_indices(npsf)]), cp.asarray(cross), offsets, npsf
@@ -282,36 +254,23 @@ class OverlapAtlas:
             target_xy = cp.asarray((target if columns is None else target[columns.ravel()]) - center)
             g = cp.asarray(np.concatenate(labels))
             s, n, nc = np.int32(self.pack.width), len(xy), self.nc
+            nn, ng = np.int32(n), np.int32(npsf)
             inv_ds = np.float64(1 / self.scale)
             start_gram = perf_counter()
             gathered = self.native.gather(selections, offsets, planes, npsf, s, nc, inv_ds)
             tiles = (n + 31) // 32
             gram = cp.empty((n, n), dtype=cp.float64)
             kernel = self.cached_gram if gathered else self.gram_kernel
-            kernel(
-                (tiles, tiles),
-                (32, 8),
-                (planes, xy, g, gram, s, np.int32(n), np.int32(npsf), nc, inv_ds) + gathered,
-            )
+            args = planes, xy, g, gram, s, nn, ng, nc, inv_ds
+            kernel((tiles, tiles), (32, 8), args + gathered)
             if self.flat_penalty:
-                _add_flat_penalty(cp)(
-                    g, *self.flat_terms, np.int32(n), np.int32(npsf), self.flat_penalty, gram
-                )
-            self.native.release(selections)
+                _add_flat_penalty(cp)(g, *self.flat_terms, nn, ng, self.flat_penalty, gram)
             self.gram_host_seconds += perf_counter() - start_gram
             self.interpolated_entries += n * (n + 1) // 2
             end_gram = self.stream.record()
-            rhs = self.cross_kernel(
-                cross,
-                xy / self.scale,
-                target_xy / self.scale,
-                g,
-                s,
-                np.int32(n),
-                nc,
-                size=n * len(target_xy),
-                shape=None if columns is None else columns.shape,
-            ).reshape(len(target_xy), n)
+            coords = xy / self.scale, target_xy / self.scale
+            m, shape = len(target_xy), None if columns is None else columns.shape
+            rhs = self.cross_kernel(cross, *coords, g, s, nn, nc, size=n * m, shape=shape).reshape(m, n)
             for a in anchors:
                 self.group_refs[a] -= 1
                 if not self.group_refs[a]:
@@ -336,33 +295,18 @@ class OverlapAtlas:
         gram, rhs, ready, gram_ready = prepared
         cp.cuda.get_current_stream().wait_event(gram_ready)
         e = cp.cuda.get_current_stream().record() if self.profile else None
-        if len(self.kappac) > 1:
+        if self.solve_many is not None:
             cp.cuda.get_current_stream().wait_event(ready)
             if not len(rhs):
                 return (cp.zeros_like(rhs, dtype=cp.float32),) + tuple(
                     cp.empty(0, dtype=cp.float32) for _ in range(3)
                 )
-            values, _ = solve_regularization_nodes(
-                solver,
-                gram,
-                rhs.T,
-                c=self.c,
-                kappac=self.kappac,
-                leakage_limit=self.leakage_limit,
-                noise_limit=self.noise_limit,
-                select=self.select_weights,
-            )
+            values, _ = self.solve_many(solver, gram, rhs.T)
             if self.profile:
                 self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
             return values
-        w, info = solve_single_node(
-            solver,
-            gram,
-            rhs.T,
-            self.penalty,
-            overwrite_overlap=True,
-            targets_ready=ready,
-        )
+        options = dict(overwrite_overlap=True, targets_ready=ready)
+        w, info = solve_single_node(solver, gram, rhs.T, self.penalty, **options)
         if self.profile:
             self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
         if info.used_mode_basis:

@@ -59,6 +59,7 @@ def solve_stock_stamp(kernel):
 
     cp = require_cuda()
     out = kernel.outst
+    limits = dict(kappac=kernel.kappaC_arr, leakage_limit=kernel.ucmin, noise_limit=kernel.smax)
     with cuda_errors(cp), PanelImcomWeightSolver() as solver:
         # Stock Cholesky and eigh both read the lower triangle.
         lower = cp.tril(cp.asarray(out.sysmata))
@@ -67,29 +68,17 @@ def solve_stock_stamp(kernel):
         for j, c in enumerate(out.outovlc):
             b = cp.asarray(out.mhalfb[j].T)
             if kernel.nv > 1:
-                (weights, leakage, noise, penalty), _ = solve_regularization_nodes(
-                    solver,
-                    matrix,
-                    b,
-                    c=c,
-                    kappac=kernel.kappaC_arr,
-                    leakage_limit=kernel.ucmin,
-                    noise_limit=kernel.smax,
-                    select=build_reduced_T_wrap,
+                products, _ = solve_regularization_nodes(
+                    solver, matrix, b, c=c, select=build_reduced_T_wrap, **limits
                 )
             else:
                 shift = float(kernel.kappaC_arr[0] * c)
                 w, _ = solve_single_node(solver, matrix, b, shift)
                 variance = cp.sum(w * w, axis=0)
-                weights = w.T
                 leakage = 1 - (cp.sum(w * b, axis=0) + shift * variance) / c
-                noise = variance
-                penalty = cp.full(kernel.m, shift)
-            for host, device in zip(
-                (out.T[j], kernel.UC_[j], kernel.Sigma_[j], kernel.kappa_[j]),
-                (weights, leakage, noise, penalty),
-                strict=True,
-            ):
+                products = w.T, leakage, variance, cp.full(kernel.m, shift)
+            outputs = out.T[j], kernel.UC_[j], kernel.Sigma_[j], kernel.kappa_[j]
+            for host, device in zip(outputs, products, strict=True):
                 device.astype(np.float32, order="C", copy=False).get(out=host)
 
 
@@ -162,65 +151,29 @@ def _geometry(block, stamps):
     sources = [_source(image) for image in block.inimages]
     ids = np.arange(block.n_inimage, dtype=np.int32)
     groups, tiles, requests = {}, {}, []
+
+    def psf_group(j, i):
+        neighbors = (block.instamps[j + dj][i + di] for dj in range(2) for di in range(2))
+        active = np.any([inst.pix_count for inst in neighbors if inst is not None], axis=0)
+        center = np.asarray(block.instamps[j][i].psf_compute_point_pix)
+        seen = {k: sources[k] for k in np.flatnonzero(active)}
+        return PsfGroup(block.outwcs, center, seen, block.cfg.psf_circ, block.cfg.psf_norm)
+
     for stamp in stamps:
         selected = []
-        for key, inst, rows, count in zip(
-            stamp.ji_st_in_s,
-            stamp.instamps,
-            stamp.selections,
-            stamp.inpix_count,
-            strict=True,
-        ):
+        fields = stamp.ji_st_in_s, stamp.instamps, stamp.selections, stamp.inpix_count
+        for key, inst, rows, count in zip(*fields, strict=True):
             if not count:
                 continue
             if key not in tiles:
                 anchor = SysMatA.ji_st2psf(key)
                 if anchor not in groups:
-                    j, i = anchor
-                    active = np.any(
-                        [
-                            neighbor.pix_count
-                            for dj in range(2)
-                            for di in range(2)
-                            if (neighbor := block.instamps[j + dj][i + di]) is not None
-                        ],
-                        axis=0,
-                    )
-                    groups[anchor] = PsfGroup(
-                        block.outwcs,
-                        np.asarray(block.instamps[j][i].psf_compute_point_pix),
-                        {i: sources[i] for i in np.flatnonzero(active)},
-                        block.cfg.psf_circ,
-                        block.cfg.psf_norm,
-                    )
-                tiles[key] = (
-                    np.column_stack((inst.x_val, inst.y_val)),
-                    anchor,
-                    np.repeat(ids, inst.pix_count),
-                )
+                    groups[anchor] = psf_group(*anchor)
+                xy = np.column_stack((inst.x_val, inst.y_val))
+                tiles[key] = xy, anchor, np.repeat(ids, inst.pix_count)
             selected.append((key, None if rows is None else rows.astype(np.int32, copy=False)))
         requests.append((selected, np.ascontiguousarray(stamp.yx_val[::-1].reshape(2, -1).T)))
     return requests, groups, tiles
-
-
-def _input_segments(stamp):
-    ends = (
-        inst.pix_cumsum if rows is None else np.searchsorted(rows, inst.pix_cumsum)
-        for inst, rows in zip(stamp.instamps, stamp.selections, strict=True)
-    )
-    return np.stack([row + start for row, start in zip(ends, stamp.inpix_cumsum[:-1], strict=True)])
-
-
-def _input_layers(stamp):
-    return np.ascontiguousarray(
-        np.hstack(
-            [
-                inst.data if rows is None else inst.data[:, rows]
-                for inst, rows in zip(stamp.instamps, stamp.selections, strict=True)
-            ]
-        ),
-        dtype=np.float32,
-    )
 
 
 def _render(taper, stamp, values, cp, *, columns=None):
@@ -230,10 +183,16 @@ def _render(taper, stamp, values, cp, *, columns=None):
     side = stamp.blk.cfg.n2f
     fade = cp.asarray(taper)
     weights, leakage, noise, penalty = values
-    segments = cp.asarray(_input_segments(stamp), dtype=cp.int32)
-    products = exposure_products(
-        cp, weights, cp.asarray(_input_layers(stamp)), segments, fade, side, columns=columns
+    selected = tuple(zip(stamp.instamps, stamp.selections, strict=True))
+    boundaries = (
+        np.searchsorted(rows, inst.pix_cumsum) if rows is not None else inst.pix_cumsum
+        for inst, rows in selected
     )
+    segments = np.stack([end + start for end, start in zip(boundaries, stamp.inpix_cumsum[:-1], strict=True)])
+    segments = cp.asarray(segments, dtype=cp.int32)
+    layers = [inst.data if rows is None else inst.data[:, rows] for inst, rows in selected]
+    data = np.ascontiguousarray(np.hstack(layers), dtype=np.float32)
+    products = exposure_products(cp, weights, cp.asarray(data), segments, fade, side, columns=columns)
     if columns is not None:
 
         def expand(value):
@@ -253,12 +212,9 @@ def _finish(stamp, download):
     n_exp = stamp.blk.n_inimage
     shape = (1, side, side)
     if download is None:
-        stamp.UC = np.ones(shape, dtype=np.float32)
-        stamp.Sigma = np.zeros(shape, dtype=np.float32)
-        stamp.kappa = np.ones(shape, dtype=np.float32)
+        stamp.UC, stamp.kappa = (np.ones(shape, dtype=np.float32) for _ in range(2))
+        stamp.Sigma, stamp.Tsum_inpix, stamp.Neff = (np.zeros(shape, dtype=np.float32) for _ in range(3))
         stamp.Tsum_stamp = np.zeros((1, n_exp), dtype=np.float32)
-        stamp.Tsum_inpix = np.zeros(shape, dtype=np.float32)
-        stamp.Neff = np.zeros(shape, dtype=np.float32)
         stamp.outimage = np.zeros((1, stamp.blk.cfg.n_inframe, side, side), dtype=np.float32)
     else:
         maps = finish_download(download)

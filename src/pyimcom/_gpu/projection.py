@@ -88,16 +88,10 @@ class OrderedPsfProjection:
             return None
         origin = native.all_world2pix(center, 0, **options)[0] + 1 - native.wcs.crpix
         a, b = (native.sip.a, native.sip.b) if native.sip else (self.no_sip, self.no_sip)
+        center_offset = group.center + 1 - output.wcs.crpix
+        controls = options.get("maxiter", 20), options.get("tolerance", 1e-4)
         xy, ok = detector_offsets(
-            matrix,
-            group.center + 1 - output.wcs.crpix,
-            self.offsets,
-            a,
-            b,
-            options.get("maxiter", 20),
-            options.get("tolerance", 1e-4),
-            origin,
-            self.psfgrp.oversamp,
+            matrix, center_offset, self.offsets, a, b, *controls, origin, self.psfgrp.oversamp
         )
         return xy[::-1] if ok else None
 
@@ -131,9 +125,8 @@ class OrderedPsfProjection:
                 if yx is None:
                     if world is None:
                         world = output_wcs.all_pix2world(self.offsets + group.center, 0)
-                    coords = native.all_world2pix(world, 0, **options) - native.all_world2pix(
-                        center, 0, **options
-                    )
+                    project = native.all_world2pix
+                    coords = project(world, 0, **options) - project(center, 0, **options)
                     yx = (coords * ps.oversamp)[:, ::-1].T
             ny, nx = model.shape
             x = yx[1].ravel() + (nx - 1) / 2 + 6

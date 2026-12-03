@@ -4,7 +4,7 @@ from functools import cache
 
 import numpy as np
 
-from .fixed_point_cuda import BALANCED_RADIX256
+from .kernel_source import raw_kernels
 
 _REFLECTION_TRANSFORM = r"""
 extern "C" __global__ void mode_reflection(const double* input,const double* matrix,
@@ -116,78 +116,54 @@ class ModeTransform:
         dims = ((n + 31) // 32, w, (parallel + group - 1) // group)
         matrix = self.linear_inverse if inverse else self.linear_forward
         shared = 2 * e * 32 * 8
-        fargs = (matrix, self.rank)
         inv, nn = np.int32(inverse), np.int32(n)
         z, o = np.int32(0), np.int32(1)
         null = np.uintp(0)
-        base, parts = cols, (null, null, null, z, z)
+        empty = null, null, null, z, z
+        base, parts = cols, empty
         if corrections:
             first, second = corrections
             base = null
             parts = (cols, first, second, np.int32(first.shape[1]), np.int32(second.shape[1]))
+
         # Assemble the initial coefficients and their two FP32 updates in
         # FP64 as they enter the inverse transform, in correction order.
-        self.apply_axis(
-            dims,
-            (32, 8),
-            (base, *fargs, temp, nn, inv, o, np.int32(inverse), *parts, np.int32(w * w), null),
-            shared_mem=shared,
-        )
-        self.apply_axis(
-            dims,
-            (32, 8),
-            (
-                temp,
-                *fargs,
-                out,
-                nn,
-                inv,
-                z,
-                np.int32(not inverse),
-                null,
-                null,
-                null,
-                z,
-                z,
-                np.int32(keep),
-                null if rounded is None else rounded,
-            ),
-            shared_mem=shared,
-        )
+        def apply(src, dst, swap, reorder, updates, count, rounded):
+            args = src, matrix, self.rank, dst, nn, inv, swap, reorder, *updates, np.int32(count), rounded
+            self.apply_axis(dims, (32, 8), args, shared_mem=shared)
+
+        apply(base, temp, o, inv, parts, w * w, null)
+        apply(temp, out, z, np.int32(not inverse), empty, keep, null if rounded is None else rounded)
         return out.T if rounded is None else (out.T, rounded.T)
 
 
 _REDUCE = r"""
-__device__ double block_sum(double x, double* work) {
-    int l=threadIdx.x&31, w=threadIdx.x>>5;
-    for (int off=16; off; off>>=1) x+=__shfl_down_sync(0xffffffff,x,off);
-    if (l==0) work[w]=x;
-    __syncthreads();
-    if (w==0) {
-        x=l<(blockDim.x>>5)?work[l]:0.;
-        for (int off=16; off; off>>=1) x+=__shfl_down_sync(0xffffffff,x,off);
+enum class Reduction { sum, max };
+template<Reduction op>
+__device__ __forceinline__ double warp_reduce(double x) {
+    for (int off=16; off; off>>=1) {
+        double other=__shfl_down_sync(0xffffffff,x,off);
+        x=op==Reduction::sum ? x+other : fmax(x,other);
     }
     return x;
 }
-__device__ double block_max(double x, double* work) {
+template<Reduction op>
+__device__ double block_reduce(double x, double* work) {
     int l=threadIdx.x&31, w=threadIdx.x>>5;
-    for (int off=16; off; off>>=1) x=fmax(x,__shfl_down_sync(0xffffffff,x,off));
+    x=warp_reduce<op>(x);
     if (l==0) work[w]=x;
     __syncthreads();
-    if (w==0) {
-        x=l<(blockDim.x>>5)?work[l]:0.;
-        for (int off=16; off; off>>=1) x=fmax(x,__shfl_down_sync(0xffffffff,x,off));
-    }
-    return x;
+    return w==0 ? warp_reduce<op>(l<(blockDim.x>>5)?work[l]:0.) : x;
 }
 """
 
 
 def refinement_kernels(cp):
     """Reuse matrix reads for the norm bound, variance, and target overlap."""
-    factor = cp.RawKernel(
-        _REDUCE
-        + r"""
+    return raw_kernels(
+        cp,
+        _REDUCE,
+        r"""
 extern "C" __global__ void factor_and_stats(const double* a, int n, float* f, double* stats) {
     const long off=(long)blockIdx.x*n;
     double sum=0.,mx=0.;
@@ -199,19 +175,14 @@ extern "C" __global__ void factor_and_stats(const double* a, int n, float* f, do
         mx=fmax(mx,x);
     }
     __shared__ double z0[32],z1[32];
-    sum=block_sum(sum,z0);
-    mx=block_max(mx,z1);
+    sum=block_reduce<Reduction::sum>(sum,z0);
+    mx=block_reduce<Reduction::max>(mx,z1);
     if (threadIdx.x==0) {
         stats[2*blockIdx.x]=sum;
         stats[2*blockIdx.x+1]=mx;
     }
 }
-""",
-        "factor_and_stats",
-    )
-    results = cp.RawKernel(
-        _REDUCE
-        + r"""
+
 extern "C" __global__ void result_stats(const double* r, const double* b, const double* w,
     const double* matrix, const int* info, double* norms, double* noise, double* cross,
     int n, double q, double g) {
@@ -227,11 +198,11 @@ extern "C" __global__ void result_stats(const double* r, const double* b, const 
         mx=fmax(mx,fabs(a));
     }
     __shared__ double z0[32],z1[32],z2[32],z3[32],z4[32];
-    er=block_sum(er,z0);
-    bn=block_sum(bn,z1);
-    wn=block_sum(wn,z2);
-    cb=block_sum(cb,z3);
-    mx=block_max(mx,z4);
+    er=block_reduce<Reduction::sum>(er,z0);
+    bn=block_reduce<Reduction::sum>(bn,z1);
+    wn=block_reduce<Reduction::sum>(wn,z2);
+    cb=block_reduce<Reduction::sum>(cb,z3);
+    mx=block_reduce<Reduction::max>(mx,z4);
     if (threadIdx.x==0) {
         noise[j]=wn;
         cross[j]=cb;
@@ -242,15 +213,15 @@ extern "C" __global__ void result_stats(const double* r, const double* b, const 
     }
 }
 """,
-        "result_stats",
     )
-    return factor, results
 
 
 @cache
-def inverse_panel_inputs(cp):
-    """Pack mirrored Cholesky blocks and initialize the batched triangular solve."""
-    return cp.RawKernel(
+def panel_kernels(cp):
+    """Pack inverse-panel inputs and mirror the completed Cholesky panels."""
+    return raw_kernels(
+        cp,
+        "",
         r"""
 extern "C" __global__ void imcom_panel_inputs(const float* factor,float* lower,float* inverse,
         unsigned long long* pointers,int n,int side,int count) {
@@ -266,16 +237,7 @@ extern "C" __global__ void imcom_panel_inputs(const float* factor,float* lower,f
         pointers[count+block]=reinterpret_cast<unsigned long long>(inverse+start);
     }
 }
-""",
-        "imcom_panel_inputs",
-    )
 
-
-@cache
-def factor_panel_mirror(cp):
-    """Copy each completed column-major lower-factor panel into the other triangle."""
-    return cp.RawKernel(
-        r"""
 extern "C" __global__ void imcom_mirror_panel(float* f,int n,int col,int w) {
     if(blockIdx.y<blockIdx.x) return;
     const int tx=threadIdx.x, ty=threadIdx.y;
@@ -294,7 +256,6 @@ extern "C" __global__ void imcom_mirror_panel(float* f,int n,int col,int w) {
     }
 }
 """,
-        "imcom_mirror_panel",
     )
 
 
@@ -308,8 +269,14 @@ def _integer_kernels(cp):
     # Store leading digits first for A and last for the weights. A GEMM
     # with increasing K then computes one radix-256 product diagonal.
     pack = cp.RawModule(
-        code=BALANCED_RADIX256
-        + r"""
+        code=r"""
+template<bool LeadingFirst>
+__device__ __forceinline__ void store_balanced_digits(signed char* out,long long q,int stride) {
+    // Bias each byte with carry, then subtract its bias by flipping its sign bit.
+    const unsigned long long bits=(q+0x808080808080ULL)^0x808080808080ULL;
+    #pragma unroll
+    for(int k=0;k<6;++k) out[(LeadingFirst ? 5-k : k)*stride]=(signed char)(bits>>(8*k));
+}
 template<class T>
 __device__ __forceinline__ void pack_digits(const T* a, signed char* digits,
         int* exponents, int n, int pitch, int rows, float* factor, const float* correction) {
@@ -427,14 +394,11 @@ class PackedResidual:
         self.a = cp.empty((p, _INT_LEVELS * p), dtype=cp.int8)
         self.ea = cp.empty(p, dtype=cp.int32)
         self.factor = cp.empty((n, n), dtype=cp.float32)
-        self._digits(matrix, self.a, self.ea, n, p, self.factor)
+        self._pack_rows(self._pack, matrix, self.a, self.ea, n, p, self.factor)
 
-    def _digits(self, matrix, dst, exponents, rows, padded_rows, factor):
-        self._pack(
-            (padded_rows,),
-            (256,),
-            (matrix, dst, exponents, np.int32(self.n), np.int32(self.pitch), np.int32(rows), factor),
-        )
+    def _pack_rows(self, kernel, matrix, dst, exponents, rows, padded_rows, extra):
+        sizes = np.int32(self.n), np.int32(self.pitch), np.int32(rows)
+        kernel((padded_rows,), (256,), (matrix, dst, exponents, *sizes, extra))
 
     def __call__(
         self, target, weights, terms, prefix=0, prefix_terms=4, *, correction=None, last_product_columns=None
@@ -446,69 +410,25 @@ class PackedResidual:
         last_columns = (
             columns if last_product_columns is None else min(columns, (last_product_columns + 3) // 4 * 4)
         )
-        if weights.dtype == cp.float32:
-            self._pack_coeff(
-                (columns,),
-                (256,),
-                (
-                    weights,
-                    self.b,
-                    self.eb,
-                    np.int32(n),
-                    np.int32(p),
-                    np.int32(m),
-                    np.uintp(0) if correction is None else correction,
-                ),
-            )
-        else:
-            self._digits(weights, self.b, self.eb, m, columns, np.uintp(0))
+        rounded = weights.dtype == cp.float32
+        pack = self._pack_coeff if rounded else self._pack
+        update = correction if rounded and correction is not None else np.uintp(0)
+        self._pack_rows(pack, weights, self.b, self.eb, m, columns, update)
         a, b, c = self.a.data.ptr, self.b.data.ptr, self.partials.data.ptr
         levels = _INT_LEVELS
         one, zero = _INT_ONE.ctypes.data, _INT_ZERO.ctypes.data
         # CUDA_R_8I / CUDA_R_32I / CUBLAS_COMPUTE_32I.
+        left = a, 3, p * levels
         for s in range(terms):
             lo = prefix if s >= prefix_terms else 0
             hi = last_columns if s + 1 == terms else columns
             if hi > lo:
-                self.blas.gemmEx(
-                    self.handle,
-                    1,
-                    0,
-                    p,
-                    hi - lo,
-                    p * (s + 1),
-                    one,
-                    a,
-                    3,
-                    p * levels,
-                    b + (lo * levels + levels - 1 - s) * p,
-                    3,
-                    p * levels,
-                    zero,
-                    c + 4 * (s * columns + lo) * p,
-                    10,
-                    p,
-                    72,
-                    -1,
-                )
+                right = b + (lo * levels + levels - 1 - s) * p, 3, p * levels
+                out = c + 4 * (s * columns + lo) * p, 10, p
+                shape = p, hi - lo, p * (s + 1)
+                self.blas.gemmEx(self.handle, 1, 0, *shape, one, *left, *right, zero, *out, 72, -1)
         residual = cp.empty_like(target, dtype=cp.float32, order="F")
-        self._combine(
-            ((n * m + 255) // 256,),
-            (256,),
-            (
-                self.partials,
-                self.ea,
-                self.eb,
-                target,
-                residual,
-                np.int32(n),
-                np.int32(m),
-                np.int32(p),
-                np.int32(columns),
-                np.int32(terms),
-                np.int32(prefix),
-                np.int32(prefix_terms),
-                np.int32(last_columns),
-            ),
-        )
+        arrays = self.partials, self.ea, self.eb, target, residual
+        sizes = n, m, p, columns, terms, prefix, prefix_terms, last_columns
+        self._combine(((n * m + 255) // 256,), (256,), (*arrays, *map(np.int32, sizes)))
         return residual

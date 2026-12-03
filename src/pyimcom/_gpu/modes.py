@@ -7,13 +7,7 @@ from functools import cache
 import numpy as np
 
 from .direct import FP64_PANEL, blocked_cholesky_solve
-from .mode_cuda import (
-    ModeTransform,
-    PackedResidual,
-    factor_panel_mirror,
-    inverse_panel_inputs,
-    refinement_kernels,
-)
+from .mode_cuda import ModeTransform, PackedResidual, panel_kernels, refinement_kernels
 from .refinement import (
     _EARLY_MANTISSA_BITS,
     TUNED_CUBLAS_VERSION,
@@ -113,38 +107,10 @@ def _panel_sweeps():
     pointer, integer = ctypes.c_void_p, ctypes.c_int
     lib = _cublas_library()
     gemm, trmm = lib.cublasSgemm_v2, lib.cublasStrmm_v2
-    gemm.argtypes = (
-        pointer,
-        integer,
-        integer,
-        integer,
-        integer,
-        integer,
-        pointer,
-        pointer,
-        integer,
-        pointer,
-        integer,
-        pointer,
-        pointer,
-        integer,
-    )
-    trmm.argtypes = (
-        pointer,
-        integer,
-        integer,
-        integer,
-        integer,
-        integer,
-        integer,
-        pointer,
-        pointer,
-        integer,
-        pointer,
-        integer,
-        pointer,
-        integer,
-    )
+    # Both ABIs pass each matrix as a pointer and a leading dimension.
+    matrix = pointer, integer
+    gemm.argtypes = (pointer, *((integer,) * 5), pointer, *matrix, *matrix, pointer, *matrix)
+    trmm.argtypes = (pointer, *((integer,) * 6), pointer, *matrix, *matrix, *matrix)
     gemm.restype = trmm.restype = integer
 
     def sweep(handle, factor, inverse, rhs, work, n, columns, tile, one, minus):
@@ -169,22 +135,8 @@ def _panel_sweeps():
             diagonal = inverse + 4 * (start // tile) * tile * tile
             target, result = work + 4 * start, rhs + 4 * start
             if end < n:
-                status = gemm(
-                    handle,
-                    0,
-                    0,
-                    width,
-                    columns,
-                    n - end,
-                    minus,
-                    factor + 4 * (end * n + start),
-                    n,
-                    rhs + 4 * end,
-                    n,
-                    one,
-                    target,
-                    n,
-                )
+                a, b = factor + 4 * (end * n + start), rhs + 4 * end
+                status = gemm(handle, 0, 0, width, columns, n - end, minus, a, n, b, n, one, target, n)
                 if status:
                     return status
             status = trmm(handle, 0, 0, 1, 0, width, columns, one, diagonal, tile, target, n, result, n)
@@ -223,26 +175,14 @@ class _InversePanels:
         diagonal = cp.empty((count, tile, tile), dtype=cp.float32)
         self.inverse = cp.empty_like(diagonal)
         ptrs = cp.empty((2, count), dtype=np.uintp)
-        inverse_panel_inputs(cp)(
+        pack, _ = panel_kernels(cp)
+        pack(
             ((tile + 31) // 32, (tile + 7) // 8, count),
             (32, 8),
             (factor, diagonal, self.inverse, ptrs, np.int32(n), np.int32(tile), np.int32(count)),
         )
-        blas.strsmBatched(
-            self.handle,
-            0,
-            0,
-            0,
-            0,
-            tile,
-            tile,
-            self.one,
-            ptrs.data.ptr,
-            tile,
-            ptrs.data.ptr + ptrs.strides[0],
-            tile,
-            count,
-        )
+        a, b = ptrs.data.ptr, ptrs.data.ptr + ptrs.strides[0]
+        blas.strsmBatched(self.handle, 0, 0, 0, 0, tile, tile, self.one, a, tile, b, tile, count)
 
     def initial(self, rhs, full_precision):
         if full_precision >= rhs.shape[1]:
@@ -261,18 +201,8 @@ class _InversePanels:
         n, m = rhs.shape
         if self.work is None or self.work.shape[1] < m:
             self.work = self.cp.empty_like(rhs, order="F")
-        status = self.sweep(
-            self.handle,
-            self.factor.data.ptr,
-            self.inverse.data.ptr,
-            rhs.data.ptr,
-            self.work.data.ptr,
-            n,
-            m,
-            self.tile,
-            self.one,
-            self.neg32.ctypes.data,
-        )
+        pointers = (a.data.ptr for a in (self.factor, self.inverse, rhs, self.work))
+        status = self.sweep(self.handle, *pointers, n, m, self.tile, self.one, self.neg32.ctypes.data)
         if status:
             raise self.blas.CUBLASError(status)
         return rhs
@@ -299,7 +229,7 @@ def _block_cholesky(solver, f, *, inverse=None):
     status = cp.empty((n + tile - 1) // tile, dtype=cp.int32)
     neg = np.array(-1.0, dtype=np.float32)
     one = solver._one32.ctypes.data
-    mirror = factor_panel_mirror(cp)
+    _, mirror = panel_kernels(cp)
     if inverse is not None:
         identity = cp.eye(tile, dtype=cp.float32)
         subpanel = min(128, tile)
@@ -330,22 +260,8 @@ def _block_cholesky(solver, f, *, inverse=None):
                         blas.sgemm(
                             g, 0, 1, height, cols, j, neg.ctypes.data, below, n, diag + 4 * j, n, one, rhs, n
                         )
-                    blas.sgemm(
-                        g,
-                        0,
-                        1,
-                        height,
-                        cols,
-                        cols,
-                        one,
-                        rhs,
-                        n,
-                        block + 4 * j * (tile + 1),
-                        tile,
-                        zero.ctypes.data,
-                        product.data.ptr,
-                        n,
-                    )
+                    inv, dest = block + 4 * j * (tile + 1), product.data.ptr
+                    blas.sgemm(g, 0, 1, height, cols, cols, one, rhs, n, inv, tile, zero.ctypes.data, dest, n)
                     f[i + j : i + j + cols, i + width :] = product[:cols, :height]
         elif height:
             blas.strsm(g, 1, 0, 1, 0, height, width, one, diag, n, below, n)
@@ -384,9 +300,8 @@ class PanelImcomWeightSolver(ImcomWeightSolver):
         # factor. Storing both triangles avoids a transposed panel sweep.
         cp = self.cp
         n = len(factor)
-        factor_panel_mirror(cp)(
-            ((n + 31) // 32, (n + 31) // 32), (32, 8), (factor, np.int32(n), np.int32(0), np.int32(n))
-        )
+        _, mirror = panel_kernels(cp)
+        mirror(((n + 31) // 32, (n + 31) // 32), (32, 8), (factor, np.int32(n), np.int32(0), np.int32(n)))
         return _InversePanels(self, factor.T, 512).apply
 
 
@@ -432,9 +347,6 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         self._check_bits = 63 if version == TUNED_CUBLAS_VERSION and exactly_symmetric else 0
         self._blocked_direct = version == TUNED_CUBLAS_VERSION and self._residual_handle is not None
 
-    def _cholesky(self, f, *, inverse=None):
-        return _block_cholesky(self, f, inverse=inverse)
-
     def _mode_solve(self, matrix, targets, *, targets_ready=None):
         cp, blas = self.cp, self.blas
         n, nrhs = targets.shape
@@ -454,10 +366,10 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
             matrix_norms = cp.max(row_stats, axis=0)
         tile = min(n, 512 if fast else 768)
         inverse = cp.empty(((n + tile - 1) // tile, tile, tile), dtype=cp.float32) if fast else None
-        info = self._cholesky(factor, inverse=inverse)
+        info = _block_cholesky(self, factor, inverse=inverse)
         panels = _InversePanels(self, factor, tile, inverse=inverse)
 
-        early, check = self._early_handle, self._residual_handle
+        early, check, transpose = self._early_handle, self._residual_handle, self.transpose
         blas.setStream(early, stream)
         blas.setStream(check, stream)
         if targets_ready is not None:
@@ -475,7 +387,6 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         else:
             modes = self.basis.forward(targets)
             weights = panels.apply(modes.astype(cp.float32, order="F")).astype(cp.float64, order="F")
-        minus, one = self._minus64.ctypes.data, self._one64.ctypes.data
         precisions = _FAST_MANTISSA_BITS if fast else _EARLY_MANTISSA_BITS
         for step, (m, bits) in enumerate(zip(self.correction_widths, precisions, strict=False)):
             if packed is not None:
@@ -499,22 +410,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                 if self._set_early_bits(early, bits) != 0:
                     return None, None
                 residual = modes[:, :m].copy(order="F")
-                blas.dgemm(
-                    early,
-                    self.transpose,
-                    0,
-                    n,
-                    m,
-                    n,
-                    minus,
-                    matrix.data.ptr,
-                    n,
-                    weights.data.ptr,
-                    n,
-                    one,
-                    residual.data.ptr,
-                    n,
-                )
+                self._matrix_product(early, matrix, weights, residual, transpose=transpose, subtract=True)
             update = panels.apply(residual.astype(cp.float32, order="F", copy=False))
             if split:
                 updates.append(update)
@@ -531,39 +427,10 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
 
         def verify(handle, quantization=0.0, gamma=0.0):
             residual[...] = targets
-            blas.dgemm(
-                handle,
-                self.transpose,
-                0,
-                n,
-                nrhs,
-                n,
-                minus,
-                matrix.data.ptr,
-                n,
-                weights.data.ptr,
-                n,
-                one,
-                residual.data.ptr,
-                n,
-            )
-            self._result_stats(
-                (nrhs,),
-                (256,),
-                (
-                    residual,
-                    targets,
-                    weights,
-                    matrix_norms,
-                    info,
-                    norms,
-                    noise,
-                    cross,
-                    np.int32(n),
-                    np.float64(quantization),
-                    np.float64(gamma),
-                ),
-            )
+            self._matrix_product(handle, matrix, weights, residual, transpose=transpose, subtract=True)
+            arrays = residual, targets, weights, matrix_norms, info, norms, noise, cross
+            controls = np.int32(n), np.float64(quantization), np.float64(gamma)
+            self._result_stats((nrhs,), (256,), (*arrays, *controls))
             return float(cp.max(norms))
 
         # Bound fixed-point truncation (including omitted slice products) and
@@ -630,13 +497,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
             if targets_ready is not None:
                 cp.cuda.get_current_stream().wait_event(targets_ready)
             return super().solve(overlap, targets, penalty)
-        overwrite = (
-            overwrite_overlap
-            and isinstance(overlap, cp.ndarray)
-            and overlap.dtype == cp.float64
-            and overlap.flags.c_contiguous
-        )
-        matrix = overlap if overwrite else cp.array(overlap, dtype=cp.float64, order="C", copy=True)
+        matrix = self._working_matrix(overlap, overwrite_overlap)
         diagonal = cp.arange(len(matrix))
         original_diagonal = matrix[diagonal, diagonal]
         tiled = self.fast_modes and self._blocked_direct and len(matrix) >= 2 * FP64_PANEL
@@ -672,5 +533,5 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                 cp.cuda.get_current_stream().wait_event(targets_ready)
             return self._direct(matrix, targets), RefinementInfo(0, None, True)
         finally:
-            if overwrite:
+            if matrix is overlap:
                 matrix[diagonal, diagonal] = original_diagonal

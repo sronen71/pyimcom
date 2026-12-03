@@ -156,26 +156,29 @@ class ImcomWeightSolver:
             factor, intermediate, lower=True, trans="T", check_finite=False, overwrite_b=True
         )
 
+    def _working_matrix(self, overlap, overwrite):
+        cp = self.cp
+        if (
+            overwrite
+            and isinstance(overlap, cp.ndarray)
+            and overlap.dtype == cp.float64
+            and overlap.flags.c_contiguous
+        ):
+            return overlap
+        return cp.array(overlap, dtype=cp.float64, order="C", copy=True)
+
+    def _matrix_product(self, handle, matrix, columns, out, *, transpose=1, subtract=False):
+        """Write A @ columns, or subtract it from an initialized output."""
+        # The overlap is row-major and the columns are column-major.
+        n, m = out.shape
+        alpha, beta = (self._minus64, self._one64) if subtract else (self._one64, self._zero64)
+        inputs = matrix.data.ptr, n, columns.data.ptr, n
+        output = beta.ctypes.data, out.data.ptr, n
+        self.blas.dgemm(handle, transpose, 0, n, m, n, alpha.ctypes.data, *inputs, *output)
+
     def _form_residual(self, handle, matrix, targets, weights, residual):
-        n, m = targets.shape
         residual[...] = targets
-        # The matrix is row-major and the RHS arrays are column-major.
-        self.blas.dgemm(
-            handle,
-            1,
-            0,
-            n,
-            m,
-            n,
-            self._minus64.ctypes.data,
-            matrix.data.ptr,
-            n,
-            weights.data.ptr,
-            n,
-            self._one64.ctypes.data,
-            residual.data.ptr,
-            n,
-        )
+        self._matrix_product(handle, matrix, weights, residual, subtract=True)
 
     def _relative_residual(self, residual, norm2):
         cp = self.cp
@@ -184,9 +187,7 @@ class ImcomWeightSolver:
     def _krylov_corrections(self, matrix, targets, weights, residual, norm2, precondition):
         """Continue from the current weights and reuse the same FP32 factor."""
         cp = self.cp
-        n, m = targets.shape
         handle = self._residual_handle
-        one, zero = self._one64.ctypes.data, self._zero64.ctypes.data
         product = cp.empty_like(residual, order="F")
         previous = None
         direction = None
@@ -198,22 +199,7 @@ class ImcomWeightSolver:
             else:
                 direction *= rz / cp.where(previous > 0, previous, 1.0)
                 direction += z
-            self.blas.dgemm(
-                handle,
-                1,
-                0,
-                n,
-                m,
-                n,
-                one,
-                matrix.data.ptr,
-                n,
-                direction.data.ptr,
-                n,
-                zero,
-                product.data.ptr,
-                n,
-            )
+            self._matrix_product(handle, matrix, direction, product)
             energy = cp.sum(direction * product, axis=0)
             alpha = cp.where(energy > 0, rz / cp.where(energy > 0, energy, 1.0), 0.0)
             weights += alpha * direction
@@ -247,13 +233,7 @@ class ImcomWeightSolver:
             or not math.isfinite(penalty)
         ):
             raise ValueError("incompatible Imcom overlaps, targets, or penalty")
-        overwrite = (
-            overwrite_overlap
-            and isinstance(overlap, cp.ndarray)
-            and overlap.dtype == cp.float64
-            and overlap.flags.c_contiguous
-        )
-        matrix = overlap if overwrite else cp.array(overlap, dtype=cp.float64, order="C", copy=True)
+        matrix = self._working_matrix(overlap, overwrite_overlap)
         targets = cp.asfortranarray(targets, dtype=cp.float64)
         n = len(targets)
         diagonal = cp.arange(n)

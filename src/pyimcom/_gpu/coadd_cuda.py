@@ -53,20 +53,7 @@ def exposure_products(cp, weights, data, segments, fade, side, *, columns=None):
     ne, layers = edges - 1, len(data)
     products = cp.empty((m, ne, layers + 1), dtype=cp.float64)
     if m:
-        _reduce_products(cp, layers)(
-            (m, (ne + 3) // 4),
-            (128,),
-            (
-                weights,
-                data,
-                segments,
-                fade,
-                np.uintp(0) if columns is None else columns,
-                np.int32(n),
-                np.int32(nt),
-                np.int32(ne),
-                np.int32(side),
-                products,
-            ),
-        )
+        arrays = weights, data, segments, fade, np.uintp(0) if columns is None else columns
+        sizes = np.int32(n), np.int32(nt), np.int32(ne), np.int32(side)
+        _reduce_products(cp, layers)((m, (ne + 3) // 4), (128,), (*arrays, *sizes, products))
     return products

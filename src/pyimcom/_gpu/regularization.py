@@ -1,7 +1,7 @@
 """Stock IMCOM reduced-basis regularization from device-resident node solves."""
 
 from dataclasses import replace
-from functools import cache
+from functools import cache, partial
 
 import numpy as np
 
@@ -44,12 +44,9 @@ def _select_weights(cp, weights, targets, c, kappac, leakage_limit, noise_limit,
     cp.multiply(combined, coefficients[0], out=combined)
     for w, a in zip(weights[1:], coefficients[1:], strict=True):
         add(w, a, combined)
-    return (
-        combined.T.astype(cp.float32, order="C", copy=False),
-        cp.asarray(uc, dtype=cp.float32),
-        cp.asarray(sigma, dtype=cp.float32),
-        cp.asarray(selected, dtype=cp.float32),
-    )
+    combined = combined.T.astype(cp.float32, order="C", copy=False)
+    products = (cp.asarray(value, dtype=cp.float32) for value in (uc, sigma, selected))
+    return combined, *products
 
 
 def _select_reduced_nodes(d, noise, c, kappac, leakage_limit, noise_limit, select):
@@ -64,19 +61,9 @@ def _select_reduced_nodes(d, noise, c, kappac, leakage_limit, noise_limit, selec
             e[:, q, p] = e[:, p, q] = d[:, q] - penalty * noise[:, p, q]
     selected, sigma, uc = (np.empty(n_out) for _ in range(3))
     coefficients = np.empty((n_out, n_nodes))
-    select(
-        noise.ravel(),
-        d.ravel() / c,
-        e.ravel() / c,
-        kappac,
-        leakage_limit,
-        noise_limit,
-        selected,
-        sigma,
-        uc,
-        coefficients.ravel(),
-    )
-
+    tables = noise.ravel(), d.ravel() / c, e.ravel() / c
+    outputs = selected, sigma, uc, coefficients.ravel()
+    select(*tables, kappac, leakage_limit, noise_limit, *outputs)
     return coefficients, uc, sigma, selected * c
 
 
@@ -127,19 +114,11 @@ def _smallest_eigenvalue(cp, overlap, diagonal, original, shifts, penalty):
             try:
                 # Find approximate low modes with the cheap FP32 inverse,
                 # then improve them on the original FP64 overlap.
-                scaled_inverse = LinearOperator(
-                    overlap.shape, lambda x: np.float32(shift) * inverse(x), dtype=cp.dtype(cp.float32)
-                )
+                dtype = cp.dtype(cp.float32)
+                scaled = LinearOperator(overlap.shape, lambda x: np.float32(shift) * inverse(x), dtype=dtype)
                 start = cp.asarray(np.random.default_rng(71).standard_normal(n, dtype=np.float32))
-                inverse_ritz, modes = eigsh(
-                    scaled_inverse,
-                    k=2,
-                    which="LA",
-                    ncv=24,
-                    maxiter=64,
-                    tol=np.sqrt(_OUTPUT_UNIT_ROUNDOFF),
-                    v0=start,
-                )
+                tol32 = np.sqrt(_OUTPUT_UNIT_ROUNDOFF)
+                inverse_ritz, modes = eigsh(scaled, k=2, which="LA", ncv=24, maxiter=64, tol=tol32, v0=start)
                 # Only two Ritz pairs enter the final test. Use the gap of
                 # the inverse Ritz estimates to budget their polishing, but
                 # verify against the original FP64 operator below.
@@ -202,6 +181,7 @@ def solve_regularization_nodes(solver, overlap, targets, *, c, kappac, leakage_l
     penalties = kappac * c
     targets = cp.asfortranarray(targets, dtype=cp.float64)
     norm2 = cp.sum(targets * targets, axis=0)
+    run = partial(solver.solve, overlap, targets, overwrite_overlap=True, target_norm2=norm2)
 
     def solve(penalty, *, stop_on_failed_factor=False):
         nonlocal anchor
@@ -210,15 +190,7 @@ def solve_regularization_nodes(solver, overlap, targets, *, c, kappac, leakage_l
             _, factor = anchor
             anchor = None
         try:
-            return solver.solve(
-                overlap,
-                targets,
-                penalty,
-                overwrite_overlap=True,
-                target_norm2=norm2,
-                stop_on_failed_factor=stop_on_failed_factor,
-                fp32_factor=factor,
-            )
+            return run(penalty, stop_on_failed_factor=stop_on_failed_factor, fp32_factor=factor)
         finally:
             overlap[diagonal, diagonal] = original
 

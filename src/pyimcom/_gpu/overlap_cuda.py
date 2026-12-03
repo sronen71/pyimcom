@@ -10,6 +10,8 @@ from itertools import combinations_with_replacement
 import numpy as np
 from scipy.fft import next_fast_len
 
+from .kernel_source import raw_kernels
+
 
 def correlation_fft_size(psf_width, halfwidth):
     """Smallest fast even grid sufficient for the retained correlation lags."""
@@ -18,7 +20,7 @@ def correlation_fft_size(psf_width, halfwidth):
     return 2 * next_fast_len((psf_width + halfwidth + 1) // 2, real=True)
 
 
-def native_table_descriptors(tables, y0=0, x0=0):
+def native_table_descriptors(tables, y0, x0):
     """Device addresses, row pitches and offsets of native correlation planes."""
     pitch = tables.shape[-1]
     origin = int(y0 * pitch + x0)
@@ -98,10 +100,7 @@ __device__ __forceinline__ float row_sub(float a,float b) { return __fsub_rn(a,b
 __device__ __forceinline__ float row_mul(float a,float b) { return __fmul_rn(a,b); }
 __device__ __forceinline__ float row_fma(float a,float b,float c) { return __fmaf_rn(a,b,c); }
 #endif
-#ifndef IMCOM_SAMPLE_LINKAGE
-#define IMCOM_SAMPLE_LINKAGE __forceinline__
-#endif
-__device__ IMCOM_SAMPLE_LINKAGE double sample(const SampleValue* t, int s, double x, double y,
+__device__ __forceinline__ double sample(const SampleValue* t, int s, double x, double y,
                                          int pitch, unsigned int origin) {
     const int ix=(int)x,iy=(int)y;
     if(ix<4 || iy<4 || ix>=s-5 || iy>=s-5) return 0.;
@@ -166,9 +165,10 @@ class PackedOverlapTables:
         self.ifft, self.irfft = ifft, irfft
         self.width = 2 * halfwidth + 13
         pre = f"#define N {nfft}\n#define F {nfft // 2 + 1}\n#define H {halfwidth}\n#define W {self.width}\n"
-        self.product_y = cp.RawKernel(
-            pre
-            + r"""
+        self.product_y, self.crop_y, self.finish_crop = raw_kernels(
+            cp,
+            pre,
+            r"""
 extern "C" __global__ void imcom_spectral_tile(const unsigned long long* desc,int count,double2* out) {
     int p=blockIdx.z,xc=blockIdx.x*32,yc=blockIdx.y*32;
     int tx=threadIdx.x,ty=threadIdx.y;
@@ -192,12 +192,7 @@ extern "C" __global__ void imcom_spectral_tile(const unsigned long long* desc,in
         if(x<F && y<N) out[((long)p*F+x)*N+y]=tile[tx][ty+k];
     }
 }
-""",
-            "imcom_spectral_tile",
-        )
-        self.crop_y = cp.RawKernel(
-            pre
-            + r"""
+
 extern "C" __global__ void imcom_fft_crop_y(const unsigned long long* desc,
                                             const double2* field,double2* out) {
     int p=blockIdx.z,xc=32*blockIdx.x,yc=32*blockIdx.y;
@@ -222,12 +217,7 @@ extern "C" __global__ void imcom_fft_crop_y(const unsigned long long* desc,
         if(x<F && y<rows) out[(long)(offset+y)*F+x]=tile[tx][ty+k];
     }
 }
-""",
-            "imcom_fft_crop_y",
-        )
-        self.finish_crop = cp.RawKernel(
-            pre
-            + r"""
+
 extern "C" __global__ void imcom_fft_finish_crop(const unsigned long long* desc,const double* fx) {
     int i=blockIdx.x*blockDim.x+threadIdx.x, p=blockIdx.y;
     const auto* plane=desc+8*p;
@@ -245,22 +235,20 @@ extern "C" __global__ void imcom_fft_finish_crop(const unsigned long long* desc,
     reinterpret_cast<float2*>(plane[2])[i]=make_float2(l,(float)(v-(double)l));
 }
 """,
-            "imcom_fft_finish_crop",
         )
 
-    def __call__(self, planes, windows):
+    def __call__(self, planes):
         cp, n = self.cp, self.nfft
         f, w = n // 2 + 1, self.width
         for start in range(0, len(planes), 24):
             chunk = planes[start : start + 24]
             count = len(chunk)
             batch = (count + 7) // 8 * 8
-            bounds = np.asarray(windows[start : start + count], dtype=np.int32)
-            y0, y1, x0, x1 = bounds.T
+            records = np.empty((count, 8), dtype=np.uint64)
+            records[:, :7] = chunk
+            y0, y1, x0, x1 = records[:, 3:7].astype(np.int32).T
             rows = np.maximum(0, np.minimum(w - 6, y1) - np.maximum(6, y0))
             row_ends = np.cumsum(rows)
-            records = np.empty((count, 8), dtype=np.uint64)
-            records[:, :3], records[:, 3:7] = chunk, bounds
             records[0, 7], records[1:, 7] = 0, row_ends[:-1]
             desc = cp.asarray(records)
             y = cp.empty((batch, f, n), dtype=cp.complex128)
@@ -281,9 +269,10 @@ class GridCrossOverlap:
 
     def __init__(self, cp, preamble, width, table_scale):
         self.cp, self.width, self.table_scale = cp, width, table_scale
-        self.stencil = cp.RawKernel(
-            preamble
-            + r"""
+        self.stencil, self.sample, self.direct = raw_kernels(
+            cp,
+            preamble,
+            r"""
 extern "C" __global__ void imcom_axis_stencils(const double* xy,const double* target,
         int s,int w,int h,int nc,int n,int* anchors,double* wx,float2* wy) {
     const long at=(long)blockIdx.x*blockDim.x+threadIdx.x;
@@ -305,12 +294,7 @@ extern "C" __global__ void imcom_axis_stencils(const double* xy,const double* ta
         else wx[k]=(double)weight[j].h+weight[j].l;
     }
 }
-""",
-            "imcom_axis_stencils",
-        )
-        self.sample = cp.RawKernel(
-            preamble
-            + r"""
+
 extern "C" __global__ void imcom_grid_cross(const unsigned long long* tables,const int* groups,
         int s,int w,int h,int n,int columns,const int* anchors,const double* wx,
         const float2* wy,double* out) {
@@ -366,12 +350,7 @@ extern "C" __global__ void imcom_grid_cross(const unsigned long long* tables,con
         if(start+off<n) out[((long)y*w+x)*n+start+off]=values[off*(w+1)+x];
     }
 }
-""",
-            "imcom_grid_cross",
-        )
-        self.direct = cp.RawKernel(
-            preamble
-            + r"""
+
 extern "C" __global__ void imcom_large_grid_cross(const unsigned long long* tables,const double* xy,
         const double* target,const int* groups,int s,int nc,int n,int m,double* out) {
     const long index=(long)blockIdx.x*blockDim.x+threadIdx.x;
@@ -381,7 +360,6 @@ extern "C" __global__ void imcom_large_grid_cross(const unsigned long long* tabl
     out[index]=sample(t,s,(xy[2*i]+nc+6)-target[2*j],(xy[2*i+1]+nc+6)-target[2*j+1],s,0);
 }
 """,
-            "imcom_large_grid_cross",
         )
 
     def __call__(self, tab, xy, target, groups, s, npix, nc, *, size, shape=None):
@@ -543,15 +521,13 @@ class NativePairCache:
             self.arena = cp.empty(self.arena_size, dtype=cp.float64)
         nt = len(selections)
         ptr = np.zeros((nt, nt, 2), dtype=np.uint64)
-        positions, groups, nselect = [], [], []
-        made = False
-        work = []
-        for i, (a, rows) in enumerate(selections):
-            n = len(self.tiles[a][0])
-            full = np.arange(n, dtype=np.int32) if rows is None else rows
-            nselect.append(len(full))
-            positions.append(full)
-            groups.append(np.full(len(full), i, dtype=np.int32))
+        positions = [
+            np.arange(len(self.tiles[a][0]), dtype=np.int32) if rows is None else rows
+            for a, rows in selections
+        ]
+        nselect = list(map(len, positions))
+        groups = [np.full(n, i, dtype=np.int32) for i, n in enumerate(nselect)]
+        made, work, expired = False, [], []
         for i, (a, _) in enumerate(selections):
             for j in range(i, nt):
                 b = selections[j][0]
@@ -563,19 +539,9 @@ class NativePairCache:
                     na, nb = len(x), len(y)
                     address = self.arena.data.ptr + self.offset[key] * 8
                     block = self.cached[key] = address, na, nb
-                    work.append(
-                        (
-                            x.data.ptr,
-                            y.data.ptr,
-                            gx.data.ptr,
-                            gy.data.ptr,
-                            address,
-                            na,
-                            nb,
-                            offsets[self.tiles[key[0]][1]],
-                            offsets[self.tiles[key[1]][1]],
-                        )
-                    )
+                    inputs = x.data.ptr, y.data.ptr, gx.data.ptr, gy.data.ptr
+                    anchors = (offsets[self.tiles[k][1]] for k in key)
+                    work.append((*inputs, address, na, nb, *anchors))
                     self.active_bytes += na * nb * 8
                     self.peak_bytes = max(self.peak_bytes, self.active_bytes)
                     self.fill_entries += na * nb if key[0] != key[1] else na * (na + 1) // 2
@@ -592,6 +558,14 @@ class NativePairCache:
                     )
                 if uses:
                     self.remaining[key] = uses - 1
+                    if uses == 1 and block is not None:
+                        expired.append(key)
+        # Descriptors keep using the shared arena. Drop only the bookkeeping
+        # for expired pairs, after accounting for every tile in this stamp.
+        for key in expired:
+            _, na, nb = self.cached.pop(key)
+            del self.remaining[key]
+            self.active_bytes -= na * nb * 8
         if work:
             width = max(d[6] for d in work)
             height = max(d[5] for d in work)
@@ -602,25 +576,8 @@ class NativePairCache:
             )
         if not made:
             return ()
-        return (
-            cp.asarray(ptr),
-            np.int32(nt),
-            cp.asarray(np.concatenate(groups)),
-            cp.asarray(np.concatenate(positions)),
-        )
-
-    def release(self, selections):
-        # Gather and reuse of arena positions are ordered on one stream.
-        # The solver receives a separate, fully assembled Gram matrix.
-        if not self.cached:
-            return
-        for i, (a, _) in enumerate(selections):
-            for b, _ in selections[i:]:
-                key = (a, b) if a <= b else (b, a)
-                if key in self.cached and self.remaining[key] == 0:
-                    _, na, nb = self.cached[key]
-                    self.active_bytes -= na * nb * 8
-                    del self.cached[key], self.remaining[key]
+        lookup = cp.asarray(ptr), np.int32(nt)
+        return (*lookup, *(cp.asarray(np.concatenate(rows)) for rows in (groups, positions)))
 
 
 @cache

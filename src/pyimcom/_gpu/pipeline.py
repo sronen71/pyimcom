@@ -3,7 +3,7 @@
 import os
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import cache
 
 import numpy as np
@@ -133,50 +133,36 @@ def run_gpu(
         # until the dependent output download has finished.
         return finish(stamp, products)
 
-    class Lane:
-        """Keep a solve stream and its library handles on one CUDA thread."""
+    @contextmanager
+    def solve_lane():
+        """Keep a solve stream and its library handles on one worker."""
 
-        def __enter__(self):
-            self.thread = ThreadPoolExecutor(max_workers=1)
-            try:
-                self.thread.submit(self.open).result()
-            except BaseException:
-                self.thread.shutdown()
-                raise
-            return self
-
-        def open(self):
+        def open_stream():
             cp.cuda.Device(device_id).use()
-            self.stream = cp.cuda.Stream(non_blocking=True)
-            with self.stream, cp.cuda.using_allocator(pool.malloc):
-                self.solver = make_solver()
+            stream = cp.cuda.Stream(non_blocking=True)
+            with stream, cp.cuda.using_allocator(pool.malloc):
+                return stream, make_solver()
 
-        def close(self):
-            with self.stream:
-                self.solver.close()
+        def close_stream():
+            with stream:
+                solver.close()
 
-        def __exit__(self, *_):
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            stream, solver = thread.submit(open_stream).result()
             try:
-                self.thread.submit(self.close).result()
+                yield thread, stream, solver
             finally:
-                self.thread.shutdown()
+                thread.submit(close_stream).result()
 
-        def products(self, stamp, prepared, columns):
-            with self.stream, cp.cuda.using_allocator(pool.malloc):
-                weights = atlas.weights(prepared, solver=self.solver)
-                e = self.stream.record() if atlas.profile else None
-                if columns is None:
-                    products = render(stamp, weights, cp)
-                else:
-                    products = render(stamp, weights, cp, columns=cp.asarray(columns.ravel()))
-                if atlas.profile:
-                    atlas.events.append(("apply", e, self.stream.record()))
-                if finish is not None:
-                    products = host.submit(finish_with_inputs, stamp, products, prepared)
-                return products
-
-        def submit(self, stamp, prepared, columns):
-            return self.thread.submit(self.products, stamp, prepared, columns)
+    def render_stamp(stream, solver, stamp, prepared, columns):
+        with stream, cp.cuda.using_allocator(pool.malloc):
+            weights = atlas.weights(prepared, solver=solver)
+            e = stream.record() if atlas.profile else None
+            options = {} if columns is None else {"columns": cp.asarray(columns.ravel())}
+            products = render(stamp, weights, cp, **options)
+            if atlas.profile:
+                atlas.events.append(("apply", e, stream.record()))
+            return products if finish is None else host.submit(finish_with_inputs, stamp, products, prepared)
 
     def make_solver():
         if adaptive:
@@ -210,44 +196,21 @@ def run_gpu(
         n_host = 3 if finish is not None else 0
         host = stack.enter_context(ThreadPoolExecutor(max_workers=n_host)) if n_host else None
         if projection is None:
-            projection = stack.enter_context(
-                project_psfs(specs, ps, workers, fast_wcs=fast)
-            )
+            projection = stack.enter_context(project_psfs(specs, ps, workers, fast_wcs=fast))
         else:
             projection.extend(specs)
         fft_workers = _host_fft_workers()
         if fast and separated_nodes and version == TUNED_CUBLAS_VERSION:
             # Leave a core for node selection and feeding the solve lanes.
             fft_workers = max(0, fft_workers - 1)
-        atlas = OverlapAtlas(
-            cp,
-            ps,
-            groups,
-            tiles,
-            geometry,
-            projection,
-            target,
-            c,
-            kappac,
-            width,
-            cache,
-            leakage_limit=leakage_limit,
-            noise_limit=noise_limit,
-            host_workers=fft_workers,
-        )
+        inputs = groups, tiles, geometry
+        node_options = dict(c=c, kappac=kappac, leakage_limit=leakage_limit, noise_limit=noise_limit)
+        atlas = OverlapAtlas(cp, ps, inputs, projection, target, width, cache, node_options, fft_workers)
         if atlas.host:
             stack.enter_context(atlas.host)
-        nlanes = _choose_solve_streams(
-            version,
-            memory,
-            atlas.cache_bytes,
-            largest,
-            width,
-            fast=fast,
-            cap=max_solve_streams,
-            n_nodes=len(kappac),
-        )
-        lanes = [stack.enter_context(Lane()) for _ in range(nlanes)]
+        limits = dict(fast=fast, cap=max_solve_streams, n_nodes=len(kappac))
+        nlanes = _choose_solve_streams(version, memory, atlas.cache_bytes, largest, width, **limits)
+        lanes = [stack.enter_context(solve_lane()) for _ in range(nlanes)]
         stack.callback(atlas.synchronize)
         pool_trims, pool_drains, pool_peak = 0, 0, 0
         reserve = 3 * 2**29
@@ -288,13 +251,14 @@ def run_gpu(
                         ):
                             yield from drain()
                             atlas.synchronize()
-                            for lane in lanes:
-                                lane.stream.synchronize()
+                            for _, stream, _ in lanes:
+                                stream.synchronize()
                             pool.free_all_blocks()
                             pool_drains += 1
                     columns = None if output_columns is None else output_columns(stamp)
                     prep = atlas.prepare(stamp_geometry, columns)
-                    pending_solves.append(lanes[lane_index % nlanes].submit(stamp, prep, columns))
+                    thread, stream, solver = lanes[lane_index % nlanes]
+                    pending_solves.append(thread.submit(render_stamp, stream, solver, stamp, prep, columns))
                     lane_index += 1
                 else:
                     pending_solves.append(None)
@@ -306,7 +270,7 @@ def run_gpu(
             cublas=version,
             solve_streams=nlanes,
             correction_widths=None if adaptive else widths,
-            relative_residual_tolerance=(lanes[0].solver.tolerance if adaptive else None),
+            relative_residual_tolerance=(lanes[0][2].tolerance if adaptive else None),
             gpu_solve_streams_cap=max_solve_streams,
             gpu_free_bytes=memory,
             planned_overlap_cache_bytes=atlas.cache_bytes,
