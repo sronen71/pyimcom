@@ -58,4 +58,5 @@ Notes:
    output_README
    report_README
    run_README
+   GPU_IMPLEMENTATION
    splitpsf_README

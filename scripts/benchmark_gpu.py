@@ -1,7 +1,7 @@
 """Run the shipped CUDA backend in the matched Roman IMCOM patch benchmark.
 
 Put the spatial-transient-detection checkout on PYTHONPATH for its data
-loader and CPU comparator. See docs/GPU_IMPLEMENTATION.md for commands.
+loader and CPU comparator. See docs/GPU_IMPLEMENTATION.rst for commands.
 """
 
 from functools import partial
@@ -29,12 +29,16 @@ def _automatic_grid(requested):
 def _warmup_gpu(_ps, *, input_layers=2, fft_grid=None, **options):
     """Warm the same pipeline on unrelated PSFs, without retaining any inputs."""
     from astropy.wcs import WCS
+    from benchmarks.roman_imcom_gpu import _configure_cuda_waits
 
+    _configure_cuda_waits()
     grid = _automatic_grid(fft_grid)
     if pipeline._host_fft_workers():
         _table_packer()(np.zeros((9, 16)), np.zeros((21, 21, 2), dtype=np.float32), 16, -4, 9, 6, 6)
-    width, sigma = options["width"], options["sigma"]
-    stationary = options["stationary"]
+    width, sigma, widths = (options.pop(k) for k in ("width", "sigma", "widths"))
+    stationary, certify = options.pop("stationary"), options.pop("certify")
+    fast = stationary and not certify
+    nodes = {k: options.pop(k) for k in ("kappac", "leakage_limit", "noise_limit")}
     out = WCS(naxis=2)
     out.wcs.ctype = ["RA---TAN", "DEC--TAN"]
     out.wcs.crpix, out.wcs.crval = [1.0, 1.0], [47.0, -12.0]
@@ -54,8 +58,7 @@ def _warmup_gpu(_ps, *, input_layers=2, fft_grid=None, **options):
         for key, (size, anchor) in enumerate(((433, 0), (457, 1), (307, 0)))
     }
     axis = np.arange(width) - (width - 1) / 2
-    y, x = np.meshgrid(axis, axis, indexing="ij")
-    positions = np.column_stack((x.ravel(), y.ravel()))
+    positions = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
     shared = [(0, None), (1, None)]
     geometry = [(shared, positions), (shared, positions + 1.0), ([(2, None)], positions)]
     sample_sigma = sigma / ps.PSFGrp.dscale
@@ -67,18 +70,13 @@ def _warmup_gpu(_ps, *, input_layers=2, fft_grid=None, **options):
 
     def render(_stamp, arrays, cp):
         weights, leakage, noise, penalty = arrays
-        if stationary:
-            n = weights.shape[1]
-            data = cp.zeros((input_layers, n), dtype=cp.float32)
-            segments = cp.asarray([[0, n]], dtype=cp.int32)
-            weights = exposure_products(cp, weights, data, segments, cp.asarray(taper), width)
-        arrays = dict(T=weights, leakage=leakage, noise=noise, kappa=penalty)
-        pipeline.finish_download(pipeline.enqueue_download(cp, arrays))
+        n = weights.shape[1]
+        data = cp.zeros((input_layers, n), dtype=cp.float32)
+        segments = cp.asarray([[0, n]], dtype=cp.int32)
+        products = exposure_products(cp, weights, data, segments, cp.asarray(taper), width)
+        return pipeline.enqueue_download(cp, products, leakage, noise, penalty)
 
-    def drain(solved):
-        for _ in solved:
-            pass
-
+    nodes["c"] = float(np.square(target).sum())
     pipeline.run_gpu(
         range(len(geometry)),
         geometry,
@@ -86,18 +84,35 @@ def _warmup_gpu(_ps, *, input_layers=2, fft_grid=None, **options):
         tiles,
         ps=ps,
         target=spectrum,
-        c=float(np.square(target).sum()),
+        node_options=nodes,
+        mode_options=(width, sigma, widths),
+        fast=fast,
         render=render,
-        collect=drain,
-        axis_scale=np.sqrt(taper) if stationary else None,
+        finish=lambda _, download: pipeline.finish_download(download),
+        consume=lambda *_: None,
+        axis_scale=np.sqrt(taper) if fast else None,
         **options,
     )
     return grid
 
 
-def _run_gpu(benchmark, block, keys, *, projection=None, fft_grid=None, **_options):
+def _run_gpu(
+    benchmark,
+    block,
+    keys,
+    *,
+    certify=False,
+    workers=6,
+    cache=True,
+    stationary=False,
+    widths=(832, 624, 368),
+    fft_grid=None,
+    projection=None,
+    max_solve_streams=None,
+):
     _automatic_grid(fft_grid)
     rows = []
+    trimmed = set()
 
     def consume(stamp):
         maps = dict(
@@ -114,10 +129,29 @@ def _run_gpu(benchmark, block, keys, *, projection=None, fft_grid=None, **_optio
             print(f"PyImcom CUDA backend: {len(rows)}/{len(keys)} stamps finished", flush=True)
 
     def retained_columns(stamp):
-        return benchmark._retained_stamp_columns(block.cfg, block.patch, (stamp.j_st, stamp.i_st))
+        key = stamp.j_st, stamp.i_st
+        columns = benchmark._retained_stamp_columns(block.cfg, block.patch, key)
+        if columns is not None:
+            trimmed.add(key)
+        return columns
 
-    stats = run_block(block, keys, consume, output_columns=retained_columns, projection=projection)
+    stats = run_block(
+        block,
+        keys,
+        consume,
+        output_columns=None if certify else retained_columns,
+        projection=projection,
+        cache_native=cache,
+        max_solve_streams=max_solve_streams,
+        workers=workers,
+        fast=stationary and not certify,
+        correction_widths=widths,
+    )
     maps, records, _ = benchmark._blend(block.cfg, block.patch, keys, rows)
+    for record in records:
+        record["exposure_weight_scope"] = (
+            "retained-output-columns" if tuple(record["stamp_yx"]) in trimmed else "full-stamp"
+        )
     return maps, records, stats, perf_counter()
 
 
@@ -127,7 +161,12 @@ def main():
 
     roman_imcom._run_gpu = partial(_run_gpu, roman_imcom)
     roman_imcom_gpu.warmup_gpu = _warmup_gpu
-    roman_imcom_gpu.project_psfs = pipeline.project_psfs
+
+    def project_psfs(*args, **kwargs):
+        roman_imcom_gpu._configure_cuda_waits()
+        return pipeline.project_psfs(*args, **kwargs)
+
+    roman_imcom_gpu.project_psfs = project_psfs
     roman_imcom.main()
 
 

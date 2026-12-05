@@ -6,7 +6,7 @@ from functools import cache
 
 import numpy as np
 
-from .direct import FP64_PANEL, blocked_cholesky_solve
+from .direct import FP64_PANEL, blocked_cholesky_solve, panel_factorization
 from .mode_cuda import ModeTransform, PackedResidual, panel_kernels, refinement_kernels
 from .refinement import (
     _EARLY_MANTISSA_BITS,
@@ -16,12 +16,10 @@ from .refinement import (
     _cublas_library,
 )
 
-# These low-cost products only propose the first corrections. The full FP64
-# check determines whether to keep them or do more work.
+# Early corrections are proposals, checked against the original FP64 problem.
 _FAST_MANTISSA_BITS = (31, 39, 55)
 
-# Select a direct factor when the shift is small on the scale of FP32
-# rounding in the Gram matrix. This is a cost heuristic, not an accuracy gate.
+# Cost heuristic for a direct factor near the Gram's FP32 rounding scale.
 _SMALL_SHIFT = 128 * np.finfo(np.float32).eps
 
 
@@ -42,9 +40,7 @@ class _GaussianModes:
             ):
                 raise ValueError("target axis scales must be positive, finite and symmetric")
             gaussian *= axis_scale
-        # The continuous Gaussian overlap is symmetric under grid reflection.
-        # Fit separate orthonormal even and odd axes so every reflected pair
-        # can share its products without dropping any target mode.
+        # Reflection-symmetric Gaussian overlaps share products across each reflected pair.
         half = width // 2
         if half:
             left, right = gaussian[:, :half], gaussian[:, -half:][:, ::-1]
@@ -88,21 +84,20 @@ class _GaussianModes:
         tile = self.cp.ascontiguousarray(tile.reshape(w, w, n).transpose(1, 0, 2))
         return (q @ tile.reshape(w, w * n)).reshape(w * w, n)
 
-    def forward(self, columns):
+    def __call__(self, columns, *, inverse=False):
         if self.transform is not None:
-            return self.transform(self.cp.asfortranarray(columns), inverse=False)
+            return self.transform(columns, inverse=inverse)
+        if inverse:
+            return self._transform(columns.T[self.restore].T, self.synthesis).T
         return self._transform(columns, self.analysis)[self.order].T
-
-    def inverse(self, coefficients):
-        if self.transform is not None:
-            return self.transform(self.cp.asfortranarray(coefficients), inverse=True)
-        return self._transform(coefficients.T[self.restore].T, self.synthesis).T
 
 
 @cache
 def _panel_sweeps():
     """Submit both triangular sweeps to the current cuBLAS stream."""
     import ctypes
+
+    from numba import njit
 
     pointer, integer = ctypes.c_void_p, ctypes.c_int
     lib = _cublas_library()
@@ -114,42 +109,33 @@ def _panel_sweeps():
     gemm.restype = trmm.restype = integer
 
     def sweep(handle, factor, inverse, rhs, work, n, columns, tile, one, minus):
-        # Matrices use cuBLAS column-major indexing. Each pointer offset is
-        # in bytes, and both orientations of the Cholesky factor are available.
-        for start in range(0, n, tile):
-            width = min(tile, n - start)
-            diagonal = inverse + 4 * (start // tile) * tile * tile
-            target, result = rhs + 4 * start, work + 4 * start
-            if start:
-                status = gemm(
-                    handle, 0, 0, width, columns, start, minus, factor + 4 * start, n, work, n, one, target, n
+        # Both orientations of the factor are stored. cuBLAS offsets are in bytes.
+        last = (n - 1) // tile
+        for transpose in (0, 1):
+            src, dst = (work, rhs) if transpose else (rhs, work)
+            for k in range(last + 1):
+                panel = last - k if transpose else k
+                start = panel * tile
+                width = min(tile, n - start)
+                end = start + width
+                target, result = src + 4 * start, dst + 4 * start
+                diagonal = inverse + 4 * panel * tile * tile
+                if transpose:
+                    count, a, b = n - end, factor + 4 * (end * n + start), dst + 4 * end
+                else:
+                    count, a, b = start, factor + 4 * start, dst
+                if count:
+                    status = gemm(handle, 0, 0, width, columns, count, minus, a, n, b, n, one, target, n)
+                    if status:
+                        return status
+                status = trmm(
+                    handle, 0, 0, transpose, 0, width, columns, one, diagonal, tile, target, n, result, n
                 )
                 if status:
                     return status
-            status = trmm(handle, 0, 0, 0, 0, width, columns, one, diagonal, tile, target, n, result, n)
-            if status:
-                return status
-        for start in range(((n - 1) // tile) * tile, -1, -tile):
-            width = min(tile, n - start)
-            end = start + width
-            diagonal = inverse + 4 * (start // tile) * tile * tile
-            target, result = work + 4 * start, rhs + 4 * start
-            if end < n:
-                a, b = factor + 4 * (end * n + start), rhs + 4 * end
-                status = gemm(handle, 0, 0, width, columns, n - end, minus, a, n, b, n, one, target, n)
-                if status:
-                    return status
-            status = trmm(handle, 0, 0, 1, 0, width, columns, one, diagonal, tile, target, n, result, n)
-            if status:
-                return status
         return 0
 
-    # PyImcom supplies Numba. Release the GIL for the whole submission loop
-    # so other lanes can prepare their stamps while cuBLAS accepts these calls.
-    try:
-        from numba import njit
-    except ImportError:
-        return sweep
+    # Let other lanes prepare their stamps while this lane submits cuBLAS calls.
     return njit(nogil=True)(sweep)
 
 
@@ -210,23 +196,12 @@ class _InversePanels:
 
 def _block_cholesky(solver, f, *, inverse=None):
     """Factor the matrix and optionally retain each inverse diagonal block."""
-    from cupy_backends.cuda.libs import cusolver
-
     cp, blas = solver.cp, solver.blas
     n = len(f)
     tile = min(n, 384) if inverse is None else inverse.shape[1]
-    stream = cp.cuda.get_current_stream().ptr
-    h = cp.cuda.device.get_cusolver_handle()
-    g = cp.cuda.device.get_cublas_handle()
-    cusolver.setStream(h, stream)
-    blas.setStream(g, stream)
     # Factor the lower triangle in cuBLAS's column-major view.
+    g, panels, decompose, status = panel_factorization(cp, blas, f, tile)
     a = f.data.ptr
-    size = cusolver.spotrf_bufferSize(h, 0, tile, a, n)
-    tail = n % tile
-    last_size = cusolver.spotrf_bufferSize(h, 0, tail, a + 4 * (n - tail) * (n + 1), n) if tail else size
-    workspace = cp.empty(max(size, last_size), dtype=cp.float32)
-    status = cp.empty((n + tile - 1) // tile, dtype=cp.int32)
     neg = np.array(-1.0, dtype=np.float32)
     one = solver._one32.ctypes.data
     _, mirror = panel_kernels(cp)
@@ -235,14 +210,11 @@ def _block_cholesky(solver, f, *, inverse=None):
         subpanel = min(128, tile)
         product = cp.empty((subpanel, n), dtype=cp.float32)
         zero = np.array(0.0, dtype=np.float32)
-    for k, i in enumerate(range(0, n, tile)):
-        width = min(tile, n - i)
-        diag = a + 4 * (i * n + i)
+    for k, (i, width, diag) in enumerate(panels):
         if i:
             off = a + 4 * i * n
             blas.sgemm(g, 0, 0, n - i, width, i, neg.ctypes.data, a + 4 * i, n, off, n, one, diag, n)
-        needed = size if width == tile else last_size
-        cusolver.spotrf(h, 0, width, diag, n, workspace.data.ptr, needed, status.data.ptr + 4 * k)
+        decompose(k, width, diag)
         height = n - i - width
         below = diag + 4 * width
         if inverse is not None:
@@ -278,9 +250,7 @@ class PanelImcomWeightSolver(ImcomWeightSolver):
     """Use the same full residual test with reusable triangular panels."""
 
     def __init__(self, *, tolerance=_PANEL_TOLERANCE, max_corrections=8, max_krylov_steps=0):
-        # A reduced-basis threshold can magnify a small shift in the node
-        # statistics into a different discrete kappa. Use a uniform FP64
-        # residual target rather than a tuned correction budget per node.
+        # A reduced-basis threshold can magnify residuals into different node choices.
         super().__init__(
             tolerance=tolerance, max_corrections=max_corrections, max_krylov_steps=max_krylov_steps
         )
@@ -306,13 +276,7 @@ class PanelImcomWeightSolver(ImcomWeightSolver):
 
 
 class GaussianImcomWeightSolver(ImcomWeightSolver):
-    """Try shorter corrections in target modes, then check every original RHS.
-
-    All modes receive the initial solve and the complete inverse transform.
-    The Gaussian basis only schedules corrections. It does not truncate the
-    target PSF, input geometry, or system. A rejected solve uses native FP64
-    Cholesky on the same shifted matrix.
-    """
+    """Schedule corrections in a full Gaussian basis, checking every original RHS."""
 
     def __init__(
         self,
@@ -378,20 +342,18 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         split = packed is not None and transform is not None and len(self.correction_widths) == 2
         updates = []
         if split:
-            # Every column enters the initial solve. Only the corrected columns
-            # also need a separate FP64 copy of their original right-hand sides.
+            # Keep the FP64 right-hand sides only for columns receiving corrections.
             modes, initial = transform(
                 targets, inverse=False, round_forward=True, correction_columns=self.correction_widths[0]
             )
             weights = panels.initial(initial, max(self.correction_widths[0], self.basis.full_precision_modes))
         else:
-            modes = self.basis.forward(targets)
+            modes = self.basis(targets)
             weights = panels.apply(modes.astype(cp.float32, order="F")).astype(cp.float64, order="F")
         precisions = _FAST_MANTISSA_BITS if fast else _EARLY_MANTISSA_BITS
         for step, (m, bits) in enumerate(zip(self.correction_widths, precisions, strict=False)):
             if packed is not None:
-                # A mode refined again can use one fewer product diagonal
-                # on its first pass. Modes refined only once keep five.
+                # Use one fewer initial product diagonal for modes refined twice.
                 prefix = self.correction_widths[1] if step == 0 and len(self.correction_widths) > 1 else 0
                 try:
                     residual = packed(
@@ -418,7 +380,9 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
                 weights[:, :m] += update
 
         weights = (
-            transform(weights, inverse=True, corrections=updates) if split else self.basis.inverse(weights)
+            transform(weights, inverse=True, corrections=updates)
+            if split
+            else self.basis(weights, inverse=True)
         )
         del packed, modes, updates
         residual = cp.empty_like(targets, order="F")
@@ -426,16 +390,13 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         noise, cross = cp.empty_like(norms), cp.empty_like(norms)
 
         def verify(handle, quantization=0.0, gamma=0.0):
-            residual[...] = targets
-            self._matrix_product(handle, matrix, weights, residual, transpose=transpose, subtract=True)
+            self._form_residual(handle, matrix, targets, weights, residual, transpose=transpose)
             arrays = residual, targets, weights, matrix_norms, info, norms, noise, cross
             controls = np.int32(n), np.float64(quantization), np.float64(gamma)
             self._result_stats((nrhs,), (256,), (*arrays, *controls))
             return float(cp.max(norms))
 
-        # Bound fixed-point truncation (including omitted slice products) and
-        # roundoff before accepting the residual. An inconclusive bound invokes
-        # the original automatic-precision FP64 product, not a looser test.
+        # Bound truncation and roundoff, or check with the full FP64 product.
         corrections = len(self.correction_widths)
         p = 0 if fast else self._check_bits
         if p and self._set_early_bits(early, p) == 0:
@@ -448,8 +409,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
             if upper <= self.tolerance:
                 self.weight_diagnostics = noise, cross
                 return weights, RefinementInfo(corrections, upper, False, True, True)
-        # Refine the current weights using the residual and factor already in
-        # memory. A normal stamp needs no restart from an unrefined solve.
+        # Continue from the checked weights using the same factor.
         previous = math.inf
         limit = self.max_corrections if fast else corrections
         for step in range(corrections, limit + 1):
@@ -506,8 +466,7 @@ class GaussianImcomWeightSolver(ImcomWeightSolver):
         matrix[diagonal, diagonal] = original_diagonal + penalty
         targets = cp.asfortranarray(targets, dtype=cp.float64)
         try:
-            # Choose one fast path up front. A failed mode solve does not
-            # restart refinement or try the blocked factorization.
+            # Choose one fast path, then at most one retry with native Cholesky.
             try:
                 if use_blocked:
                     weights = blocked_cholesky_solve(

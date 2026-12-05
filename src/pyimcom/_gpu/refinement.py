@@ -1,10 +1,4 @@
-"""Solve all Imcom target-weight systems with checked FP64 residuals.
-
-The FP32 factor is only a preconditioner. Early corrections can use cheaper
-fixed-point products. The original matrix, accumulated solution, and
-residual-based stopping test remain in FP64. Without FP64 tensor emulation
-or convergence, use direct FP64 Cholesky on the same matrix.
-"""
+"""Mixed-precision refinement with an FP64 acceptance test and native solve."""
 
 import math
 from dataclasses import dataclass
@@ -16,11 +10,9 @@ import numpy as np
 TUNED_CUBLAS_VERSION = 131001
 
 
-# cublasMath_t value in CUDA 13.0 Update 2 and later. Older CuPy wrappers do
-# not expose the constant even when the loaded cuBLAS supports it.
+# cublasMath_t from CUDA 13.0 Update 2, not exposed by older CuPy wrappers.
 _FP64_EMULATED_FIXEDPOINT_MATH = 8
-# Use more integer slices as the residual shrinks. These products propose
-# corrections only. A separate dynamic-precision product certifies the result.
+# Use more integer slices as the residual shrinks, then certify separately.
 _EARLY_MANTISSA_BITS = (39, 47, 55)
 
 
@@ -58,16 +50,16 @@ class RefinementInfo:
     krylov_steps: int = 0
 
 
-class ImcomWeightSolver:
-    """Reusable single-stream solver for a symmetric penalized overlap matrix.
+def solve_triangular_pair(factor, rhs):
+    """Apply both halves of a lower Cholesky factor using CuPy."""
+    from cupyx.scipy.linalg import solve_triangular
 
-    Each column of ``targets`` is the overlap of one target PSF with the
-    native input PSFs. For scalar ``penalty``, solve
-    ``(overlap + penalty * I) @ weights = targets`` for every column.
-    An optional ``fp32_factor`` is a Fortran-order lower Cholesky factor
-    of the same shifted system, used only as a preconditioner.
-    Use within a context manager to release the dedicated cuBLAS handle.
-    """
+    y = solve_triangular(factor, rhs, lower=True, check_finite=False)
+    return solve_triangular(factor, y, lower=True, trans="T", check_finite=False, overwrite_b=True)
+
+
+class ImcomWeightSolver:
+    """Single-stream solver for ``(A + penalty * I) @ weights = targets``."""
 
     def __init__(self, *, tolerance=2e-13, max_corrections=5, max_krylov_steps=0):
         import cupy as cp
@@ -124,7 +116,6 @@ class ImcomWeightSolver:
         self.close()
 
     def _precondition(self, factor, rhs):
-        # Left-side lower-triangular non-unit solve, first L then L.T.
         handle = self.cp.cuda.device.get_cublas_handle()
         self.blas.setStream(handle, self.cp.cuda.get_current_stream().ptr)
         n, m = rhs.shape
@@ -147,14 +138,10 @@ class ImcomWeightSolver:
 
     def _direct(self, matrix, targets):
         from cupyx import errstate
-        from cupyx.scipy.linalg import solve_triangular
 
         with errstate(linalg="raise"):
             factor = self.cp.linalg.cholesky(matrix)
-        intermediate = solve_triangular(factor, targets, lower=True, check_finite=False)
-        return solve_triangular(
-            factor, intermediate, lower=True, trans="T", check_finite=False, overwrite_b=True
-        )
+        return solve_triangular_pair(factor, targets)
 
     def _working_matrix(self, overlap, overwrite):
         cp = self.cp
@@ -176,9 +163,9 @@ class ImcomWeightSolver:
         output = beta.ctypes.data, out.data.ptr, n
         self.blas.dgemm(handle, transpose, 0, n, m, n, alpha.ctypes.data, *inputs, *output)
 
-    def _form_residual(self, handle, matrix, targets, weights, residual):
+    def _form_residual(self, handle, matrix, targets, weights, residual, *, transpose=1):
         residual[...] = targets
-        self._matrix_product(handle, matrix, weights, residual, subtract=True)
+        self._matrix_product(handle, matrix, weights, residual, transpose=transpose, subtract=True)
 
     def _relative_residual(self, residual, norm2):
         cp = self.cp
@@ -189,8 +176,7 @@ class ImcomWeightSolver:
         cp = self.cp
         handle = self._residual_handle
         product = cp.empty_like(residual, order="F")
-        previous = None
-        direction = None
+        previous = direction = None
         for step in range(1, self.max_krylov_steps + 1):
             z = precondition(residual.astype(cp.float32, order="F")).astype(cp.float64, order="F")
             rz = cp.sum(residual * z, axis=0)
@@ -209,8 +195,8 @@ class ImcomWeightSolver:
                 self._form_residual(handle, matrix, targets, weights, product)
                 error = self._relative_residual(product, norm2)
                 if error <= self.tolerance:
-                    return step, error
-        return 0, None
+                    return step, error, product
+        return 0, None, None
 
     def solve(
         self,
@@ -222,6 +208,7 @@ class ImcomWeightSolver:
         target_norm2=None,
         stop_on_failed_factor=False,
         fp32_factor=None,
+        accept_residual=None,
     ):
         cp = self.cp
         if (
@@ -252,8 +239,7 @@ class ImcomWeightSolver:
                 if fp32_factor is None
                 else self._reuse_preconditioner(fp32_factor)
             )
-            weights = precondition(targets.astype(cp.float32, order="F"))
-            weights = weights.astype(cp.float64, order="F")
+            weights = precondition(targets.astype(cp.float32, order="F")).astype(cp.float64, order="F")
             residual = cp.empty_like(targets, order="F")
             if target_norm2 is None:
                 target_norm2 = cp.sum(targets * targets, axis=0)
@@ -272,6 +258,8 @@ class ImcomWeightSolver:
                 if handle == self._residual_handle:
                     error = self._relative_residual(residual, norm2)
                     if error <= self.tolerance:
+                        if accept_residual is not None:
+                            accept_residual(weights, residual)
                         return weights, RefinementInfo(step, error, False)
                     if not error < previous_error:
                         break
@@ -279,11 +267,12 @@ class ImcomWeightSolver:
                 if step < self.max_corrections:
                     weights += precondition(residual.astype(cp.float32, order="F"))
             if self.max_krylov_steps:
-                # Continue refinement using the residual of the current weights.
-                extra, error = self._krylov_corrections(
+                extra, error, final_residual = self._krylov_corrections(
                     matrix, targets, weights, residual, norm2, precondition
                 )
                 if extra:
+                    if accept_residual is not None:
+                        accept_residual(weights, final_residual)
                     return weights, RefinementInfo(step, error, False, krylov_steps=extra)
         except cp.linalg.LinAlgError:
             if stop_on_failed_factor:

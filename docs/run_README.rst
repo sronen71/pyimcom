@@ -100,6 +100,7 @@ and then call:
 For NVIDIA CUDA, install ``python -m pip install '.[gpu]'`` from the checkout
 and set ``"LAKERNEL": "GPUCholesky"`` in the JSON config. The run command
 is unchanged. If CUDA cannot run, the GPU backend raises an error.
+See :doc:`GPU_IMPLEMENTATION` for usage, compatibility, and benchmark details.
 
 You could put this in a loop in a Perl script, but on the Ohio Supercomputer Center we found it is faster to just make a job array and run a separate job for each block.
 

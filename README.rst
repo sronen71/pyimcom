@@ -48,7 +48,7 @@ Optional NVIDIA GPU backend
 
 From this checkout, install with ``python -m pip install '.[gpu]'`` and set
 ``"LAKERNEL": "GPUCholesky"`` in your coaddition config. CPU Cholesky
-remains the default. See the `GPU implementation guide <docs/GPU_IMPLEMENTATION.md>`_.
+remains the default. See the `GPU implementation guide <docs/GPU_IMPLEMENTATION.rst>`_.
 
 Overview of PyIMCOM concepts
 ----------------------------

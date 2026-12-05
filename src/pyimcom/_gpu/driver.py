@@ -4,6 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy, deepcopy
+from functools import partial
 from threading import Lock
 
 import numpy as np
@@ -55,10 +56,18 @@ def solve_stock_stamp(kernel):
     """Solve stock overlap matrices on CUDA, also producing explicit weights."""
     from ..lakernel import build_reduced_T_wrap
     from .modes import PanelImcomWeightSolver
-    from .regularization import solve_regularization_nodes, solve_single_node
+    from .regularization import (
+        single_node_products,
+        solve_regularization_nodes,
+        solve_single_node,
+        weak_regularization,
+    )
 
     cp = require_cuda()
     out = kernel.outst
+    fp64 = weak_regularization(kernel.kappaC_arr)
+    if fp64:
+        out.T = np.empty(out.T.shape, dtype=np.float64)
     limits = dict(kappac=kernel.kappaC_arr, leakage_limit=kernel.ucmin, noise_limit=kernel.smax)
     with cuda_errors(cp), PanelImcomWeightSolver() as solver:
         # Stock Cholesky and eigh both read the lower triangle.
@@ -73,13 +82,11 @@ def solve_stock_stamp(kernel):
                 )
             else:
                 shift = float(kernel.kappaC_arr[0] * c)
-                w, _ = solve_single_node(solver, matrix, b, shift)
-                variance = cp.sum(w * w, axis=0)
-                leakage = 1 - (cp.sum(w * b, axis=0) + shift * variance) / c
-                products = w.T, leakage, variance, cp.full(kernel.m, shift)
+                result = solve_single_node(solver, matrix, b, shift)
+                products = single_node_products(solver, result, b, shift, c, fp64_weights=fp64)
             outputs = out.T[j], kernel.UC_[j], kernel.Sigma_[j], kernel.kappa_[j]
             for host, device in zip(outputs, products, strict=True):
-                device.astype(np.float32, order="C", copy=False).get(out=host)
+                device.get(out=host)
 
 
 def _cpu_workers():
@@ -91,8 +98,7 @@ def prepare_inputs(block, prepare):
     """Prepare exposures concurrently with independent WCSLIB state."""
     batches = {}
     for index, image in enumerate(block.inimages):
-        # Stock mask processing updates the shared permanent-mask slice in
-        # place in some configurations. Keep exposures on that SCA ordered.
+        # Keep in-place updates to the same detector mask ordered.
         key = index if block.pmask is None else image.idsca[1]
         batches.setdefault(key, []).append(image)
 
@@ -107,12 +113,11 @@ def prepare_inputs(block, prepare):
                 image.blk = block
 
     with ThreadPoolExecutor(max_workers=_cpu_workers()) as pool:
-        for _ in pool.map(run, batches.values()):
-            pass
+        list(pool.map(run, batches.values()))
 
 
 def uses_fused_pipeline(block, visualize):
-    """Whether stock overlap assembly needs to be retained for these features."""
+    """Whether the model supports the fused CUDA path."""
     from .. import psfutil as ps
 
     cfg = block.cfg
@@ -131,8 +136,7 @@ def uses_fused_pipeline(block, visualize):
 def _source(image):
     from .projection import PsfSource
 
-    # Cache the model once per exposure. A worker's private WCS must never
-    # be used by another worker, and some stock PSF models are mutable.
+    # Serialize access to the private WCS and potentially mutable PSF model.
     private_image = copy(image)
     lock = Lock()
 
@@ -176,7 +180,7 @@ def _geometry(block, stamps):
     return requests, groups, tiles
 
 
-def _render(taper, stamp, values, cp, *, columns=None):
+def _render(stamp, values, cp, *, taper, columns=None):
     from .coadd_cuda import exposure_products
     from .pipeline import enqueue_download
 
@@ -193,6 +197,7 @@ def _render(taper, stamp, values, cp, *, columns=None):
     layers = [inst.data if rows is None else inst.data[:, rows] for inst, rows in selected]
     data = np.ascontiguousarray(np.hstack(layers), dtype=np.float32)
     products = exposure_products(cp, weights, cp.asarray(data), segments, fade, side, columns=columns)
+    arrays = products, leakage, noise, penalty
     if columns is not None:
 
         def expand(value):
@@ -200,8 +205,8 @@ def _render(taper, stamp, values, cp, *, columns=None):
             full[columns] = value
             return full
 
-        products, leakage, noise, penalty = map(expand, (products, leakage, noise, penalty))
-    return enqueue_download(cp, {"products": products, "UC": leakage, "Sigma": noise, "kappa": penalty})
+        arrays = tuple(map(expand, arrays))
+    return enqueue_download(cp, *arrays)
 
 
 def _finish(stamp, download):
@@ -217,8 +222,7 @@ def _finish(stamp, download):
         stamp.Tsum_stamp = np.zeros((1, n_exp), dtype=np.float32)
         stamp.outimage = np.zeros((1, stamp.blk.cfg.n_inframe, side, side), dtype=np.float32)
     else:
-        maps = finish_download(download)
-        products = maps["products"]
+        products, *maps = finish_download(download)
         weights, image = products[:, :, 0], products[:, :, 1:].sum(axis=1)
         stamp.Tsum_stamp = weights.sum(axis=0, keepdims=True) / stamp.blk.cfg.n2**2
         stamp.Tsum_inpix = weights.sum(axis=1).reshape(shape)
@@ -226,20 +230,32 @@ def _finish(stamp, download):
         square = np.einsum("ij,ij->i", weights, weights)
         stamp.Neff = np.divide(norm**2, square, out=np.zeros_like(norm), where=square > 0).reshape(shape)
         stamp.outimage = image.T.reshape(1, -1, side, side).astype(np.float32)
-        stamp.UC, stamp.Sigma, stamp.kappa = (maps[name].reshape(shape) for name in ("UC", "Sigma", "kappa"))
+        stamp.UC, stamp.Sigma, stamp.kappa = (value.reshape(shape) for value in maps)
     for arr in (stamp.UC, stamp.Sigma, stamp.kappa, stamp.Neff):
         OutStamp.trapezoid(arr, stamp.blk.cfg.fade_kernel)
     return stamp
 
 
-def run_block(block, stamp_keys, consume, *, output_columns=None, projection=None):
+def run_block(
+    block,
+    stamp_keys,
+    consume,
+    *,
+    output_columns=None,
+    projection=None,
+    cache_native=True,
+    max_solve_streams=None,
+    workers=None,
+    fast=None,
+    correction_widths=(544, 224),
+):
     """Process a stamp sequence in the normal PyImcom accumulation order."""
     from .. import psfutil as ps
     from ..coadd import OutStamp
     from .pipeline import run_gpu
 
-    cp = require_cuda()
     cfg = block.cfg
+    cp = require_cuda()
     stamps = [OutStamp(block, j, i, _geometry_only=True) for j, i in stamp_keys]
     requests, groups, tiles = _geometry(block, stamps)
     taper = np.ones((cfg.n2f, 1), dtype=np.float64)
@@ -249,40 +265,38 @@ def run_block(block, stamp_keys, consume, *, output_columns=None, projection=Non
     sigma = (
         (cfg.sigmatarget if gaussian else max(cfg.sigmatarget, 0.5)) * cfg.inpsf_oversamp * ps.PSFGrp.dscale
     )
-    widths = tuple(min(n, cfg.n2f**2) for n in (544, 224))
+    modes = cfg.n2f, sigma, tuple(min(n, cfg.n2f**2) for n in correction_widths)
+    if fast is None:
+        fast = gaussian or len(cfg.kappaC_arr) > 1
 
-    def render(stamp, values, cp, *, columns=None):
-        return _render(taper, stamp, values, cp, columns=columns)
+    def consume_stamp(stamp, result):
+        consume(_finish(stamp, None) if result is None else result)
+        stamp.clear()
 
-    def collect(results):
-        for stamp, result in zip(stamps, results, strict=True):
-            consume(_finish(stamp, None) if result is None else result)
-            stamp.clear()
-
+    nodes = dict(
+        c=float(block.outpsfovl.outovlc[0]),
+        kappac=cfg.kappaC_arr,
+        leakage_limit=cfg.uctarget,
+        noise_limit=cfg.sigmamax,
+    )
     with cuda_errors(cp):
-        _, stats = run_gpu(
+        return run_gpu(
             stamps,
             requests,
             groups,
             tiles,
             ps=ps,
             target=block.outpsfgrp.psf_rft[0],
-            c=float(block.outpsfovl.outovlc[0]),
-            kappac=cfg.kappaC_arr,
-            leakage_limit=cfg.uctarget,
-            noise_limit=cfg.sigmamax,
-            width=cfg.n2f,
-            sigma=sigma,
-            widths=widths,
-            workers=_cpu_workers(),
-            certify=not gaussian and len(cfg.kappaC_arr) == 1,
-            stationary=gaussian or len(cfg.kappaC_arr) > 1,
-            cache=True,
-            render=render,
+            node_options=nodes,
+            mode_options=modes,
+            workers=_cpu_workers() if workers is None else workers,
+            fast=fast,
+            cache=cache_native,
+            render=partial(_render, taper=taper),
             finish=_finish,
-            collect=collect,
-            axis_scale=np.sqrt(taper) if gaussian else None,
+            consume=consume_stamp,
+            axis_scale=np.sqrt(taper) if gaussian and fast else None,
             output_columns=output_columns,
             projection=projection,
-        )
-    return stats
+            max_solve_streams=max_solve_streams,
+        )[1]

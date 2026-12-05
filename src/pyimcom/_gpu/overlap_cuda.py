@@ -10,7 +10,7 @@ from itertools import combinations_with_replacement
 import numpy as np
 from scipy.fft import next_fast_len
 
-from .kernel_source import raw_kernels
+from .kernel_source import TILE_TRANSPOSE, raw_kernels
 
 
 def correlation_fft_size(psf_width, halfwidth):
@@ -31,7 +31,7 @@ def native_table_descriptors(tables, y0, x0):
 
 
 def compensated_sampler(assignments):
-    """Generate the same stencil with two FP32 components per coefficient."""
+    """Generate both precision variants from the same pinned stencil polynomial."""
     return (
         r"""
 using SampleValue = float2;
@@ -60,14 +60,38 @@ __device__ __forceinline__ Pair operator*(Pair a, Pair b) {
     e = __fmaf_rn(a.h,b.l,__fmaf_rn(a.l,b.h,e));
     return renormalize(m,e);
 }
-__device__ __forceinline__ void weights(double x, Pair* w) {
-    Pair fh(x),fh2,e_,o_;
+template<class T>
+__device__ __forceinline__ void weights(double x, T* w) {
+    T fh(x),fh2,e_,o_;
 """
         + assignments
         + r"""
 }
-// Blackwell can perform two independently rounded FP32 operations in one
-// instruction. Pair neighboring rows of the same D5512 stencil.
+#ifdef IMCOM_FP64_STENCIL
+using Stencil = double;
+using CrossWeight = double;
+__device__ __forceinline__ double unpack_value(float2 v) { return (double)v.x+v.y; }
+__device__ __forceinline__ double sample(const SampleValue* t,int s,double x,double y,
+                                        int pitch,unsigned int origin) {
+    const int ix=(int)x,iy=(int)y;
+    if(ix<4 || iy<4 || ix>=s-5 || iy>=s-5) return 0.;
+    double wx[10],wy[10],sum=0.;
+    weights(x-ix-.5,wx);
+    weights(y-iy-.5,wy);
+    #pragma unroll
+    for(int dy=0;dy<10;++dy) {
+        const auto* row=t+((long)(iy+dy-4)*pitch+ix-4-origin);
+        double part=0.;
+        #pragma unroll
+        for(int dx=0;dx<10;++dx) part=fma(wx[dx],unpack_value(row[dx]),part);
+        sum=fma(wy[dy],part,sum);
+    }
+    return sum;
+}
+#else
+using Stencil = Pair;
+using CrossWeight = float2;
+// Pair neighboring stencil rows using Blackwell's independent FP32 lanes.
 #if __CUDA_ARCH__ >= 1000
 using RowFloat = unsigned long long;
 constexpr int rows_per_step = 2;
@@ -107,8 +131,7 @@ __device__ __forceinline__ double sample(const SampleValue* t, int s, double x, 
     Pair wx[10], wy[10];
     weights(x-ix-0.5,wx);
     weights(y-iy-0.5,wy);
-    // A power-of-two scale leaves room for the accumulator offset even
-    // for table values near the top of the FP32 range.
+    // Leave room for the bias even near the top of the FP32 range.
     #pragma unroll
     for(int k=0;k<10;++k) { wx[k].h*=0.0625f; wx[k].l*=0.0625f; }
     double sum=0.;
@@ -145,11 +168,21 @@ __device__ __forceinline__ double sample(const SampleValue* t, int s, double x, 
     }
     return 16.*sum;
 }
+#endif
 __device__ __forceinline__ double sample_plane(const unsigned long long* planes,int index,
                                                int s,double x,double y) {
     const unsigned long long layout=planes[2*index+1];
     return sample(reinterpret_cast<const SampleValue*>(planes[2*index]),s,x,y,
                   (unsigned int)layout,(unsigned int)(layout>>32));
+}
+__device__ __forceinline__ double pixel_overlap(const unsigned long long* tab,
+    const double* x,const double* y,int p,int q,int s,int g,int nc,double inv_ds) {
+    if(p>q) {
+        int k=p; p=q; q=k;
+        const double* z=x; x=y; y=z;
+    }
+    const int t=p*(2*g-p+1)/2+q-p;
+    return sample_plane(tab,t,s,(x[0]-y[0])*inv_ds+nc+6,(x[1]-y[1])*inv_ds+nc+6);
 }
 """
     )
@@ -167,55 +200,35 @@ class PackedOverlapTables:
         pre = f"#define N {nfft}\n#define F {nfft // 2 + 1}\n#define H {halfwidth}\n#define W {self.width}\n"
         self.product_y, self.crop_y, self.finish_crop = raw_kernels(
             cp,
-            pre,
+            pre + TILE_TRANSPOSE,
             r"""
 extern "C" __global__ void imcom_spectral_tile(const unsigned long long* desc,int count,double2* out) {
-    int p=blockIdx.z,xc=blockIdx.x*32,yc=blockIdx.y*32;
-    int tx=threadIdx.x,ty=threadIdx.y;
-    __shared__ double2 tile[32][33];
+    int p=blockIdx.z,row0=blockIdx.y*32,col0=blockIdx.x*32;
     const double2* a=p<count?reinterpret_cast<const double2*>(desc[8*p]):nullptr;
     const double2* b=p<count?reinterpret_cast<const double2*>(desc[8*p+1]):nullptr;
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        int x=xc+tx,y=yc+ty+k;
+    LOAD_TILE(double2, "unroll",
         double2 z=make_double2(0.,0.);
-        if(p<count && x<F && y<N) {
-            double2 u=a[y*F+x],v=b[y*F+x];
+        if(p<count && j<F && i<N) {
+            double2 u=a[i*F+j],v=b[i*F+j];
             z=make_double2(u.x*v.x+u.y*v.y,u.y*v.x-u.x*v.y);
         }
-        tile[ty+k][tx]=z;
-    }
-    __syncthreads();
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        int x=xc+ty+k,y=yc+tx;
-        if(x<F && y<N) out[((long)p*F+x)*N+y]=tile[tx][ty+k];
-    }
+        TILE_VALUE=z;
+    )
+    STORE_TRANSPOSE(if(i<F && j<N) out[((long)p*F+i)*N+j]=TRANSPOSE_VALUE;)
 }
 
 extern "C" __global__ void imcom_fft_crop_y(const unsigned long long* desc,
                                             const double2* field,double2* out) {
-    int p=blockIdx.z,xc=32*blockIdx.x,yc=32*blockIdx.y;
-    int tx=threadIdx.x,ty=threadIdx.y;
+    int p=blockIdx.z,row0=32*blockIdx.x,col0=32*blockIdx.y;
     const auto* plane=desc+8*p;
     int first=max(6,(int)plane[3]), rows=min(W-6,(int)plane[4])-first;
     int offset=plane[7];
-    __shared__ double2 tile[32][33];
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        int x=xc+ty+k,y=yc+tx;
-        if(x<F && y<rows) {
-            int q=first+y-H-6;
-            if(q<0) q+=N;
-            tile[ty+k][tx]=field[((long)p*F+x)*N+q];
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        int x=xc+tx,y=yc+ty+k;
-        if(x<F && y<rows) out[(long)(offset+y)*F+x]=tile[tx][ty+k];
-    }
+    LOAD_TILE(double2, "unroll", if(i<F && j<rows) {
+        int q=first+j-H-6;
+        if(q<0) q+=N;
+        TILE_VALUE=field[((long)p*F+i)*N+q];
+    })
+    STORE_TRANSPOSE(if(j<F && i<rows) out[(long)(offset+i)*F+j]=TRANSPOSE_VALUE;)
 }
 
 extern "C" __global__ void imcom_fft_finish_crop(const unsigned long long* desc,const double* fx) {
@@ -254,8 +267,7 @@ extern "C" __global__ void imcom_fft_finish_crop(const unsigned long long* desc,
             y = cp.empty((batch, f, n), dtype=cp.complex128)
             self.product_y(((f + 31) // 32, (n + 31) // 32, batch), (32, 8), (desc, np.int32(count), y))
             y = self.ifft(y, axis=-1, norm="forward", overwrite_x=True)
-            # FFT plans are reused across different windows. Each retained row
-            # gets its own independent transform, including for ragged batches.
+            # Pad the ragged batch to reuse FFT plans across windows.
             row_batch = max(1, (int(row_ends[-1]) + 511) // 512) * 512
             x = cp.empty((row_batch, f), dtype=cp.complex128)
             self.crop_y(((f + 31) // 32, max(1, (int(rows.max()) + 31) // 32), count), (32, 8), (desc, y, x))
@@ -274,7 +286,7 @@ class GridCrossOverlap:
             preamble,
             r"""
 extern "C" __global__ void imcom_axis_stencils(const double* xy,const double* target,
-        int s,int w,int h,int nc,int n,int* anchors,double* wx,float2* wy) {
+        int s,int w,int h,int nc,int n,int* anchors,double* wx,CrossWeight* wy) {
     const long at=(long)blockIdx.x*blockDim.x+threadIdx.x;
     if(at>=(long)n*(w+h)) return;
     const int axis=at>=(long)n*w, count=axis?h:w;
@@ -285,19 +297,24 @@ extern "C" __global__ void imcom_axis_stencils(const double* xy,const double* ta
     const int ix=(int)x;
     anchors[at]=ix;
     if(ix<4 || ix>=s-5) return;
-    Pair weight[10];
+    Stencil weight[10];
     weights(x-ix-.5,weight);
     #pragma unroll
     for(int j=0;j<10;j++) {
         const long k=((long)i*10+j)*count+u;
+#ifdef IMCOM_FP64_STENCIL
+        if(axis) wy[k]=weight[j];
+        else wx[k]=weight[j];
+#else
         if(axis) wy[k]=make_float2(weight[j].h,weight[j].l);
         else wx[k]=(double)weight[j].h+weight[j].l;
+#endif
     }
 }
 
 extern "C" __global__ void imcom_grid_cross(const unsigned long long* tables,const int* groups,
         int s,int w,int h,int n,int columns,const int* anchors,const double* wx,
-        const float2* wy,double* out) {
+        const CrossWeight* wy,double* out) {
     const int lane=threadIdx.x, group=threadIdx.y, y=blockIdx.x;
     const int start=(blockIdx.y+blockIdx.z*gridDim.y)*blockDim.y, i=start+group;
     // The last group can be partial. Every warp participates in the tile transpose.
@@ -306,18 +323,25 @@ extern "C" __global__ void imcom_grid_cross(const unsigned long long* tables,con
     const int* xs=anchors+(long)safe*w;
     const int iy=anchors[(long)n*w+(long)safe*h+y];
     const bool valid=i<n && iy>=4 && iy<s-5;
-    // Only table columns in [0,s) can contribute. The first valid x
-    // stencil starts at or after this column, including at a detector edge.
+    // The first valid stencil cannot read earlier than this column.
     const int first=max(0,xs[w-1]-4);
     extern __shared__ double vertical[];
     double* sums=vertical+group*(columns+1);
-    __shared__ float2 y_weights[8][10];
+    __shared__ CrossWeight y_weights[8][10];
     if(valid && lane<10) y_weights[group][lane]=wy[((long)i*10+lane)*h+y];
     __syncthreads();
-    // Neighboring lanes read consecutive table columns. Within each
-    // column, recover the FP32 product and addition roundoff in ten taps.
+    // Read contiguous columns and recover FP32 roundoff within each column.
     for(int k=lane;k<columns;k+=32) {
         const int col=first+k;
+#ifdef IMCOM_FP64_STENCIL
+        double part=0.;
+        if(valid && col<s) {
+            const auto* src=table+(long)(iy-4)*s+col;
+            #pragma unroll
+            for(int j=0;j<10;j++) part=fma(y_weights[group][j],unpack_value(src[j*s]),part);
+        }
+        sums[k]=part;
+#else
         float part=0.f,error=0.f;
         if(valid && col<s) {
             const float2* src=table+(long)(iy-4)*s+col;
@@ -332,6 +356,7 @@ extern "C" __global__ void imcom_grid_cross(const unsigned long long* tables,con
             }
         }
         sums[k]=(double)part+(double)error;
+#endif
     }
     __syncthreads();
     double* values=vertical+blockDim.y*(columns+1);
@@ -378,7 +403,7 @@ extern "C" __global__ void imcom_large_grid_cross(const unsigned long long* tabl
             return out
         anchors = cp.empty(n * (w + h), dtype=cp.int32)
         wx = cp.empty((n, 10, w), dtype=cp.float64)
-        wy = cp.empty((n, 10, h, 2), dtype=cp.float32)
+        wy = cp.empty((n, 10, h), dtype=cp.uint64)  # double or an FP32 pair
         ww, hh = np.int32(w), np.int32(h)
         self.stencil(
             ((n * (w + h) + 127) // 128,), (128,), (xy, target, s, ww, hh, nc, npix, anchors, wx, wy)
@@ -394,10 +419,7 @@ extern "C" __global__ void imcom_large_grid_cross(const unsigned long long* tabl
         return out
 
 
-def native_pair_kernel(cp, preamble):
-    return cp.RawKernel(
-        preamble
-        + r"""
+NATIVE_PAIR = r"""
 extern "C" __global__ void imcom_native_pair(
     const unsigned long long* tab, const unsigned long long* work,
     int s, int g, int nc, double inv_ds
@@ -409,40 +431,24 @@ extern "C" __global__ void imcom_native_pair(
     const int* gb=reinterpret_cast<const int*>(desc[3]);
     double* out=reinterpret_cast<double*>(desc[4]);
     const int na=desc[5], nb=desc[6];
-    const int i0=blockIdx.y*32, j0=blockIdx.x*32;
-    if(i0>=na || j0>=nb || (a==b && i0>j0)) return;
-    const int tx=threadIdx.x,ty=threadIdx.y;
-    __shared__ double tile[32][33];
-    #pragma unroll 1
-    for(int dy=0;dy<32;dy+=8) {
-        const int i=i0+ty+dy, j=j0+tx;
-        double val=0.;
+    const int row0=blockIdx.y*32,col0=blockIdx.x*32;
+    if(row0>=na || col0>=nb || (a==b && row0>col0)) return;
+    LOAD_TILE(double, "unroll 1",
+        double value=0.;
         if(i<na && j<nb) {
             const double* x=a+2*i;
             const double* y=b+2*j;
-            int p=desc[7]+ga[i], q=desc[8]+gb[j];
-            if(p>q || (a==b && p==q && i>j)) {
-                int k=p; p=q; q=k;
-                const double* z=x; x=y; y=z;
-            }
-            const int t=p*(2*g-p+1)/2+q-p;
-            val=sample_plane(tab,t,s,
-                (x[0]-y[0])*inv_ds+nc+6,(x[1]-y[1])*inv_ds+nc+6);
-            out[(long)i*nb+j]=val;
+            const int p=desc[7]+ga[i],q=desc[8]+gb[j];
+            if(a==b && p==q && i>j) { const double* z=x; x=y; y=z; }
+            value=pixel_overlap(tab,x,y,p,q,s,g,nc,inv_ds);
+            out[(long)i*nb+j]=value;
         }
-        tile[ty+dy][tx]=val;
-    }
-    if(a!=b || i0==j0) return;
-    __syncthreads();
-    #pragma unroll
-    for(int dy=0;dy<32;dy+=8) {
-        const int i=j0+ty+dy,j=i0+tx;
-        if(i<nb && j<na) out[(long)i*nb+j]=tile[tx][ty+dy];
-    }
-}
-""",
-        "imcom_native_pair",
+        TILE_VALUE=value;
     )
+    if(a!=b || row0==col0) return;
+    STORE_TRANSPOSE(if(i<nb && j<na) out[(long)i*nb+j]=TRANSPOSE_VALUE;)
+}
+"""
 
 
 def _native_arena(ranges, sizes):
@@ -492,19 +498,25 @@ class NativePairCache:
                     count[key] += 1
                     lives[key] = lives.get(key, (index, index))[0], index
                     sample_work[key] += sizes[a] * sizes[b]
-        # Skip pairs for which filling the native rectangle would not save
-        # even one full interpolation pass over the selected positions.
-        self.remaining = {
-            k: v
-            for k, v in count.items()
-            if v > 1 and sample_work[k] >= 1.25 * len(tiles[k[0]][0]) * len(tiles[k[1]][0])
-        }
-        self.offset, self.arena_size = _native_arena(
-            lives, {k: len(tiles[k[0]][0]) * len(tiles[k[1]][0]) for k in self.remaining}
-        )
+        # Cache only pairs that save interpolation over their lifetime.
+        sizes = {k: len(tiles[k[0]][0]) * len(tiles[k[1]][0]) for k in count if count[k] > 1}
+        sizes = {k: size for k, size in sizes.items() if sample_work[k] >= 1.25 * size}
+        self.remaining = {k: count[k] for k in sizes}
+        self.offset, self.arena_size = _native_arena(lives, sizes)
         self.arena = None
-        self.fill_entries = self.gather_entries = self.fill_pairs = 0
-        self.active_bytes = self.peak_bytes = 0
+        self.active_bytes = 0
+        self.stats = dict(
+            cached_native_entries=0,
+            reused_native_entries=0,
+            cached_native_pairs=0,
+            native_cache_peak_bytes=0,
+            native_cache_arena_bytes=self.arena_size * 8,
+        )
+
+    def disable(self):
+        """Drop optional native-pair reuse before allocating its arena."""
+        self.remaining.clear()
+        self.arena_size = self.stats["native_cache_arena_bytes"] = 0
 
     def _tile(self, key):
         if key not in self.device:
@@ -516,9 +528,13 @@ class NativePairCache:
         """Build the lookup table and per-column indices for a selected stamp."""
         if not self.remaining:
             return ()
-        cp = self.cp
+        cp, stats = self.cp, self.stats
         if self.arena is None:
-            self.arena = cp.empty(self.arena_size, dtype=cp.float64)
+            try:
+                self.arena = cp.empty(self.arena_size, dtype=cp.float64)
+            except cp.cuda.memory.OutOfMemoryError:
+                self.disable()
+                return ()
         nt = len(selections)
         ptr = np.zeros((nt, nt, 2), dtype=np.uint64)
         positions = [
@@ -527,7 +543,7 @@ class NativePairCache:
         ]
         nselect = list(map(len, positions))
         groups = [np.full(n, i, dtype=np.int32) for i, n in enumerate(nselect)]
-        made, work, expired = False, [], []
+        made, work, released = False, [], 0
         for i, (a, _) in enumerate(selections):
             for j in range(i, nt):
                 b = selections[j][0]
@@ -543,29 +559,27 @@ class NativePairCache:
                     anchors = (offsets[self.tiles[k][1]] for k in key)
                     work.append((*inputs, address, na, nb, *anchors))
                     self.active_bytes += na * nb * 8
-                    self.peak_bytes = max(self.peak_bytes, self.active_bytes)
-                    self.fill_entries += na * nb if key[0] != key[1] else na * (na + 1) // 2
-                    self.fill_pairs += 1
+                    peak = "native_cache_peak_bytes"
+                    stats[peak] = max(stats[peak], self.active_bytes)
+                    stats["cached_native_entries"] += na * nb if a != b else na * (na + 1) // 2
+                    stats["cached_native_pairs"] += 1
                 if block is not None:
-                    # Positive stride means the cache follows the stamp's tile
-                    # order, negative means the stored ordering was reversed.
+                    # Negative stride denotes reversed tile order.
                     made = True
-                    pointer, _, width = block
+                    pointer, height, width = block
                     stride = width if a <= b else -width
                     ptr[i, j] = pointer, np.int64(stride).view(np.uint64)
-                    self.gather_entries += (
+                    stats["reused_native_entries"] += (
                         nselect[i] * nselect[j] if i != j else nselect[i] * (nselect[i] + 1) // 2
                     )
+                    if uses == 1:
+                        del self.cached[key], self.remaining[key]
+                        released += height * width * 8
+                        continue
                 if uses:
                     self.remaining[key] = uses - 1
-                    if uses == 1 and block is not None:
-                        expired.append(key)
-        # Descriptors keep using the shared arena. Drop only the bookkeeping
-        # for expired pairs, after accounting for every tile in this stamp.
-        for key in expired:
-            _, na, nb = self.cached.pop(key)
-            del self.remaining[key]
-            self.active_bytes -= na * nb * 8
+        # Expired tiles still overlap this stamp's allocations for the peak count.
+        self.active_bytes -= released
         if work:
             width = max(d[6] for d in work)
             height = max(d[5] for d in work)
@@ -602,27 +616,20 @@ __device__ __forceinline__ double gram_value(int i,int j,const unsigned long lon
             return stride>0 ? data[row[l]*stride+row[r]] : data[-row[r]*stride+row[l]];
         }
     }
-    int p=grp[l],q=grp[r];
-    if(p>q) {
-        const int oldp=p, oldl=l;
-        p=q; q=oldp; l=r; r=oldl;
-    }
-    const int t=p*(2*g-p+1)/2+q-p;
-    const double x=(xy[2*l]-xy[2*r])*inv_ds+nc+6;
-    const double y=(xy[2*l+1]-xy[2*r+1])*inv_ds+nc+6;
-    return sample_plane(tab,t,s,x,y);
+    return pixel_overlap(tab,xy+2*l,xy+2*r,grp[l],grp[r],s,g,nc,inv_ds);
 }
 """
 
 
-def overlap_kernels(cp, routine_path, width, scale):
+def overlap_kernels(cp, routine_path, width, scale, *, fp64=False):
     """Build the overlap kernels with the pinned PyImcom stencil coefficients."""
     preamble = overlap_stencil(routine_path)
-    # Interpolate each off-diagonal tile only once. Its transpose is written
-    # from shared memory so both stores use contiguous global memory.
+    if fp64:
+        preamble = "#define IMCOM_FP64_STENCIL\n" + preamble
     source = (
         preamble
         + GRAM_VALUE
+        + TILE_TRANSPOSE
         + """
 extern "C" __global__ void imcom_gram_d5512(
     const unsigned long long* tab,
@@ -632,31 +639,22 @@ extern "C" __global__ void imcom_gram_d5512(
     ,const unsigned long long* cached, int nt, const int* tile_id, const int* row
 #endif
 ) {
-    const int i0=blockIdx.y*32,j0=blockIdx.x*32;
-    if(i0>j0) return;
-    const int tx=threadIdx.x,ty=threadIdx.y;
-    __shared__ double tile[32][33];
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        const int i=i0+ty+k,j=j0+tx;
+    const int row0=blockIdx.y*32,col0=blockIdx.x*32;
+    if(row0>col0) return;
+#ifndef IMCOM_NATIVE_CACHE
+    const unsigned long long* cached=nullptr;
+    const int nt=0,*tile_id=nullptr,*row=nullptr;
+#endif
+    LOAD_TILE(double, "unroll",
         double value=0.;
         if(i<n && j<n) {
-#ifdef IMCOM_NATIVE_CACHE
             value=gram_value(i,j,tab,xy,grp,s,g,nc,inv_ds,cached,nt,tile_id,row);
-#else
-            value=gram_value(i,j,tab,xy,grp,s,g,nc,inv_ds,nullptr,0,nullptr,nullptr);
-#endif
             out[(long)i*n+j]=value;
         }
-        tile[ty+k][tx]=value;
-    }
-    if(i0==j0) return;
-    __syncthreads();
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        const int i=j0+ty+k,j=i0+tx;
-        if(i<n && j<n) out[(long)i*n+j]=tile[tx][ty+k];
-    }
+        TILE_VALUE=value;
+    )
+    if(row0==col0) return;
+    STORE_TRANSPOSE(if(i<n && j<n) out[(long)i*n+j]=TRANSPOSE_VALUE;)
 }
 """
     )
@@ -664,5 +662,5 @@ extern "C" __global__ void imcom_gram_d5512(
         cp.RawKernel(source, "imcom_gram_d5512"),
         cp.RawKernel(source, "imcom_gram_d5512", options=("-DIMCOM_NATIVE_CACHE",)),
         GridCrossOverlap(cp, preamble, width, scale),
-        native_pair_kernel(cp, preamble),
+        cp.RawKernel(preamble + TILE_TRANSPOSE + NATIVE_PAIR, "imcom_native_pair"),
     )

@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import cache
 from itertools import combinations_with_replacement, groupby, product
+from math import prod
 from threading import Event, Lock, Semaphore
 from typing import NamedTuple
 
@@ -12,15 +13,15 @@ import numpy as np
 from scipy.fft import ifft, irfft, rfft2
 
 
-def correlation_indices(sizes, pair):
-    """PSF indices for an anchor pair, in overlap-table order."""
+def correlation_layout(sizes, windows, pair, width):
+    """Plane order, retained window and buffer shape for either FFT backend."""
     a, b = pair
     left = range(sizes[a])
-    if b is None:
-        return list(product(left, (0,)))
-    if a == b:
-        return list(combinations_with_replacement(left, 2))
-    return list(product(left, range(sizes[b])))
+    right = range(1 if b is None else sizes[b])
+    pairs = list(combinations_with_replacement(left, 2) if a == b else product(left, right))
+    window = windows.get(pair, (0, width, 0, width))
+    y0, y1, x0, x1 = window
+    return pairs, window, (len(pairs), y1 - y0, x1 - x0)
 
 
 class _HostSpectra(NamedTuple):
@@ -38,8 +39,7 @@ def native_fft_period(raw, halfwidth, full_period):
         if positions.size:
             center = occupied.shape[axis] // 2
             radius = max(radius, center - positions[0], positions[-1] - center)
-    # Two PSFs within this radius have no correlation outside ±2*radius.
-    # No periodic copy can reach the requested lags when N-halfwidth > 2*radius.
+    # Periodic copies miss the requested lags when N-halfwidth > 2*radius.
     need = max(*occupied.shape, 2 * radius + halfwidth + 1)
     return next((n for n in (384, 416, 448, 480, 512, 528, 560, 576) if need <= n < full_period), full_period)
 
@@ -56,9 +56,7 @@ def native_correlation_windows(tiles, pairs, halfwidth, scale):
     width = 2 * halfwidth + 13
     windows = {}
     for a, b in pairs:
-        # A table is sampled at (position_a - position_b)/scale + halfwidth + 6.
-        # D5512 reads floor(position)-4 through floor(position)+5. Keep one
-        # extra tap on either side for the alternate origin used in a dense replay.
+        # Keep ten D5512 taps and an extra tap on each side for coordinate rounding.
         low = (boxes[a][0] - boxes[b][1]) / scale + halfwidth + 6
         high = (boxes[a][1] - boxes[b][0]) / scale + halfwidth + 6
         x0, y0 = np.clip(np.floor(low) - 5, 0, width - 1).astype(int)
@@ -84,16 +82,12 @@ def _table_packer():
     return pack
 
 
-def host_correlation_tables(left, right, pairs, period, halfwidth, allocate, window):
-    """Return FP64 correlations as high/low pairs, with the usual zero margin.
-
-    Input spectra are contiguous in the first inverse-transform direction.
-    The second transform only needs rows at retained vertical lags.
-    """
+def host_correlation_tables(left, right, layout, period, halfwidth, allocate):
+    """Transform retained lags only and pack them as high/low FP32 pairs."""
     pack = _table_packer()
     width = 2 * halfwidth + 13
-    y0, y1, x0, x1 = window
-    out = allocate((len(pairs), y1 - y0, x1 - x0, 2), np.float32)
+    pairs, (y0, y1, x0, x1), shape = layout
+    out = allocate((*shape, 2), np.float32)
     out.fill(0)
     tables = out.view(np.uint64).reshape(out.shape[:3])
     center = halfwidth + 6
@@ -139,8 +133,8 @@ class HostCorrelationPrep:
         self.pending_bytes = 0
         self.max_pending_bytes = 2**31
         self.windows = windows
-        self.full_window = (0, 2 * halfwidth + 13, 0, 2 * halfwidth + 13)
-        self.used = self.missed = 0
+        self.width = 2 * halfwidth + 13
+        self.stats = dict(host_correlation_workers=workers, host_correlation_planes=0, host_missed_planes=0)
 
     def __enter__(self):
         with ExitStack() as stack:
@@ -175,12 +169,12 @@ class HostCorrelationPrep:
         )
         return pinned, _HostSpectra(period, native, full)
 
-    def _make(self, left, right, indices, window):
+    def _make(self, left, right, layout):
         a, b = left.result()[1], right.result()[1]
         fa, fb, period = (
             (a.native, b.native, a.period) if a.period == b.period else (a.full, b.full, self.period)
         )
-        return host_correlation_tables(fa, fb, indices, period, self.halfwidth, self.allocate, window)
+        return host_correlation_tables(fa, fb, layout, period, self.halfwidth, self.allocate)
 
     def _plan(self):
         spectra, seen = {}, set()
@@ -194,29 +188,22 @@ class HostCorrelationPrep:
                         raw = self.projection.get(anchor)
                         spectra[anchor] = self.forward_pool.submit(self._forward, raw)
                         self.projected[anchor].set_result((raw, spectra[anchor]))
-                # Let the GPU start immediately. Later frames can overlap
-                # CPU table assembly with the independent stamp solves.
-                if frame >= 2:
-                    for i, a in enumerate(anchors):
-                        for b in (None, *anchors[i:]):
-                            pair = a, b
-                            if pair in seen:
-                                continue
-                            seen.add(pair)
-                            indices = correlation_indices(self.sizes, pair)
-                            window = self.windows.get(pair, self.full_window)
-                            y0, y1, x0, x1 = window
-                            size = len(indices) * 8 * (y1 - y0) * (x1 - x0)
-                            with self.lock:
-                                if (
-                                    pair in self.consumed
-                                    or self.pending_bytes + size > self.max_pending_bytes
-                                ):
-                                    continue
-                                right = self.target if b is None else spectra[b]
-                                job = self.table_pool.submit(self._make, spectra[a], right, indices, window)
-                                self.pending[pair] = job, size, len(indices)
-                                self.pending_bytes += size
+                # Let the GPU start before scheduling CPU tables.
+                pairs = ((a, b) for i, a in enumerate(anchors) for b in (None, *anchors[i:]))
+                for a, b in pairs if frame >= 2 else ():
+                    pair = a, b
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    layout = correlation_layout(self.sizes, self.windows, pair, self.width)
+                    size = prod(layout[2]) * 8
+                    with self.lock:
+                        if pair in self.consumed or self.pending_bytes + size > self.max_pending_bytes:
+                            continue
+                        right = self.target if b is None else spectra[b]
+                        job = self.table_pool.submit(self._make, spectra[a], right, layout)
+                        self.pending[pair] = job, size, len(layout[0])
+                        self.pending_bytes += size
                 for anchor in anchors:
                     self.remaining[anchor] -= 1
                     if not self.remaining[anchor]:
@@ -252,9 +239,9 @@ class HostCorrelationPrep:
         if job.done():
             self._release(size)
             result = job.result()
-            self.used += len(result)
+            self.stats["host_correlation_planes"] += len(result)
             return result
-        self.missed += count
+        self.stats["host_missed_planes"] += count
         job.cancel()
         job.add_done_callback(lambda _: self._release(size))
         return None

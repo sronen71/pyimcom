@@ -112,8 +112,8 @@ def test_interface(tmp_path, kernel):
     script += "False\n"
     # PSFNORM
     script += "False\n"
-    # AMPPPEN
-    script += "\n"
+    # AMPPEN
+    script += "0.0 0.25\n" if kernel == "GPUCholesky" else "\n"
     # FLATPEN
     script += "\n"
     # PSFINTERP
@@ -158,8 +158,7 @@ def test_interface(tmp_path, kernel):
     # and we can now see if the configuration was built properly
     assert cfg.Nside == 2592
     assert cfg.NsideP == 2664
-    assert cfg.amp_penalty[0] == 0.0
-    assert cfg.amp_penalty[1] == 0.0
+    assert cfg.amp_penalty == (0.0, 0.25 if kernel == "GPUCholesky" else 0.0)
     assert cfg.cfg_file is None
     assert cfg.cr_mask_rate == 0.0
     assert _fpcheck(cfg.dec, -44.1, 1e-8)

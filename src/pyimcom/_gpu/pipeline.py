@@ -4,7 +4,6 @@ import os
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from functools import cache
 
 import numpy as np
 
@@ -12,50 +11,31 @@ from .modes import GaussianImcomWeightSolver, PanelImcomWeightSolver
 from .overlap_atlas import OverlapAtlas
 from .projection import OrderedPsfProjection
 from .refinement import TUNED_CUBLAS_VERSION
+from .regularization import nodes_are_separated, weak_regularization
+
+_LIBRARY_HEADROOM = 9 * 2**28
 
 
-def _choose_solve_streams(version, free, cache_bytes, largest, width, *, fast, cap, n_nodes=1):
+def _solve_lane_bytes(largest, width, n_nodes):
+    stamp_bytes = 24 * largest**2 + (40 + 8 * (n_nodes - 1)) * largest * width**2
+    # Include queued assemblies.
+    return (5 * stamp_bytes + 1) // 2
+
+
+def _choose_solve_streams(version, free, cache_bytes, lane_bytes, *, fast, cap):
     """Limit the concurrent solves to the memory available after overlap caching."""
     if version != TUNED_CUBLAS_VERSION:
         return 1
     supported = 3 if fast else 2
-    stamp_bytes = 24 * largest**2 + (40 + 8 * (n_nodes - 1)) * largest * width**2
-    # Budget for queued assemblies and stream-ordered allocations as well as
-    # the working solve. Leave fixed space for FFTs and CUDA library scratch.
-    per_stream = (5 * stamp_bytes + 1) // 2
-    available = free - cache_bytes - 9 * 2**28
-    fit = max(1, available // per_stream)
+    available = free - cache_bytes - _LIBRARY_HEADROOM
+    fit = max(1, available // lane_bytes)
     return min(supported, fit, cap if cap is not None else supported)
 
 
 def _host_fft_workers():
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    # Projection and transfers have bounded queues. FFT workers can use the
-    # same CPUs while those queues wait for the GPU.
+    # FFT workers reuse cores while the other queues wait for CUDA.
     return min(8, max(0, cores - 1))
-
-
-@cache
-def _configure_cuda_waits():
-    """Let waiting CUDA workers sleep when the runner owns a fresh context."""
-    try:
-        from cuda.bindings import driver
-    except ImportError:
-        return
-    success = driver.CUresult.CUDA_SUCCESS
-    if driver.cuInit(0)[0] != success:
-        return
-    status, current = driver.cuCtxGetCurrent()
-    if status != success or int(current):
-        return
-    status, device = driver.cuDeviceGet(0)
-    if status == success:
-        status, flags, active = driver.cuDevicePrimaryCtxGetState(device)
-        if status == success and not active:
-            policy = driver.CUctx_flags
-            driver.cuDevicePrimaryCtxSetFlags(
-                device, (flags & ~int(policy.CU_CTX_SCHED_MASK)) | int(policy.CU_CTX_SCHED_BLOCKING_SYNC)
-            )
 
 
 def project_psfs(specs, ps, workers, *, fast_wcs=False):
@@ -64,7 +44,6 @@ def project_psfs(specs, ps, workers, *, fast_wcs=False):
 
     from pyimcom.routine import iD5512C
 
-    _configure_cuda_waits()
     interpolate = njit(nogil=True, cache=True)(iD5512C.py_func)
     return OrderedPsfProjection(specs, ps.PSFGrp, interpolate, empty_pinned, workers, fast_wcs=fast_wcs)
 
@@ -77,20 +56,14 @@ def run_gpu(
     *,
     ps,
     target,
-    c,
-    kappac,
-    width,
-    sigma,
-    leakage_limit,
-    noise_limit,
-    widths,
+    node_options,
+    mode_options,
     workers,
-    certify,
-    stationary,
+    fast,
     cache,
     render,
-    collect,
-    finish=None,
+    finish,
+    consume,
     projection=None,
     max_solve_streams=None,
     axis_scale=None,
@@ -98,18 +71,16 @@ def run_gpu(
 ):
     """Pipeline overlap assembly, solves, and downloads in output-stamp order.
 
-    Each geometry item gives the selected rows of the neighboring native
-    tiles and the output (x, y) positions. Coordinates use the output pixel
-    grid. ``output_columns`` may select a rectangular part of that target grid.
-
-    ``render`` runs in the solve stream and can enqueue a pinned download.
-    ``finish`` runs on a host worker and waits for that download. ``collect``
-    consumes the results in stamp order, with ``None`` for empty stamps.
+    ``render`` enqueues a download, ``finish`` completes it on a host worker,
+    and ``consume`` receives the ordered results, with ``None`` for empty stamps.
     """
+    width, _, widths = mode_options
     if not any(selections for selections, _ in geometry):
-        # No PSF projection, overlap assembly or GPU context is needed.
-        return collect(None for _ in geometry), dict(
+        for stamp in stamps:
+            consume(stamp, None)
+        return None, dict(
             solve_streams=0,
+            gpu_solve_streams_cap=max_solve_streams,
             projected_groups=0,
             cached_correlation_planes=0,
             cached_native_pairs=0,
@@ -119,18 +90,14 @@ def run_gpu(
     import cupy as cp
     from cupy_backends.cuda.libs import cublas
 
-    _configure_cuda_waits()
     device_id = cp.cuda.Device().id
+    kappac = node_options["kappac"]
     adaptive = len(kappac) > 1
-    fast = stationary and (not adaptive or not certify)
-    nodes = np.asarray(kappac)
-    # Nearby shifts give nearly parallel weight vectors. The reduced basis
-    # can amplify errors there even after the fast node residual checks pass.
-    separated_nodes = adaptive and np.all(nodes[:-1] > 0.0) and np.all(nodes[1:] >= 2.0 * nodes[:-1])
+    # Nearly parallel node weights need the tighter reduced-basis residual check.
+    separated_nodes = adaptive and nodes_are_separated(kappac) and not weak_regularization(kappac)
 
     def finish_with_inputs(stamp, products, _prepared):
-        # Gram and RHS allocations belong to the atlas stream. Retain them
-        # until the dependent output download has finished.
+        # Keep allocations from the atlas stream alive until download.
         return finish(stamp, products)
 
     @contextmanager
@@ -162,19 +129,16 @@ def run_gpu(
             products = render(stamp, weights, cp, **options)
             if atlas.profile:
                 atlas.events.append(("apply", e, stream.record()))
-            return products if finish is None else host.submit(finish_with_inputs, stamp, products, prepared)
+            return host.submit(finish_with_inputs, stamp, products, prepared)
 
     def make_solver():
         if adaptive:
             if fast and separated_nodes:
-                # Keep a uniform FP64 residual check. The fast coadd is
-                # qualified on the final images rather than node decisions.
+                # Qualify this gate on the final images, not exact node decisions.
                 return PanelImcomWeightSolver(tolerance=1e-12, max_corrections=5, max_krylov_steps=6)
             return PanelImcomWeightSolver()
         return GaussianImcomWeightSolver(
-            width,
-            sigma,
-            widths,
+            *mode_options,
             exactly_symmetric=True,
             fast_modes=fast,
             axis_scale=axis_scale if fast else None,
@@ -193,8 +157,8 @@ def run_gpu(
     )
     pool = cp.cuda.MemoryAsyncPool()
     with cp.cuda.using_allocator(pool.malloc), ExitStack() as stack:
-        n_host = 3 if finish is not None else 0
-        host = stack.enter_context(ThreadPoolExecutor(max_workers=n_host)) if n_host else None
+        n_host = 3
+        host = stack.enter_context(ThreadPoolExecutor(max_workers=n_host))
         if projection is None:
             projection = stack.enter_context(project_psfs(specs, ps, workers, fast_wcs=fast))
         else:
@@ -204,19 +168,21 @@ def run_gpu(
             # Leave a core for node selection and feeding the solve lanes.
             fft_workers = max(0, fft_workers - 1)
         inputs = groups, tiles, geometry
-        node_options = dict(c=c, kappac=kappac, leakage_limit=leakage_limit, noise_limit=noise_limit)
         atlas = OverlapAtlas(cp, ps, inputs, projection, target, width, cache, node_options, fft_workers)
         if atlas.host:
             stack.enter_context(atlas.host)
-        limits = dict(fast=fast, cap=max_solve_streams, n_nodes=len(kappac))
-        nlanes = _choose_solve_streams(version, memory, atlas.cache_bytes, largest, width, **limits)
+        lane_bytes = _solve_lane_bytes(largest, width, len(kappac))
+        if atlas.native.arena_size and atlas.cache_bytes + lane_bytes + _LIBRARY_HEADROOM > memory:
+            atlas.cache_bytes -= 8 * atlas.native.arena_size
+            atlas.native.disable()
+        nlanes = _choose_solve_streams(
+            version, memory, atlas.cache_bytes, lane_bytes, fast=fast, cap=max_solve_streams
+        )
         lanes = [stack.enter_context(solve_lane()) for _ in range(nlanes)]
         stack.callback(atlas.synchronize)
         pool_trims, pool_drains, pool_peak = 0, 0, 0
         reserve = 3 * 2**29
-
-        def complete(products):
-            return products.result() if finish is not None and products is not None else products
+        minimum = max(512 * 2**20, 10 * largest**2 + 8 * largest * width**2)
 
         def resolve(work):
             return None if work is None else work.result()
@@ -229,26 +195,23 @@ def run_gpu(
             # Bound the two queues separately, but always yield in stamp order.
             def drain():
                 while pending_downloads:
-                    yield complete(pending_downloads.popleft())
+                    yield resolve(pending_downloads.popleft())
                 while pending_solves:
-                    yield complete(resolve(pending_solves.popleft()))
+                    yield resolve(resolve(pending_solves.popleft()))
 
             for stamp, stamp_geometry in zip(stamps, geometry, strict=True):
                 if len(pending_solves) > nlanes:
                     pending_downloads.append(resolve(pending_solves.popleft()))
                 if len(pending_downloads) > n_host:
-                    yield complete(pending_downloads.popleft())
+                    yield resolve(pending_downloads.popleft())
                 if stamp_geometry[0]:
                     reserved = pool.total_bytes()
                     pool_peak = max(pool_peak, reserved)
-                    # The allocator can release unused pages while solves are
-                    # still running. Drain only when reclaiming them isn't enough.
+                    # Reclaim unused pages without draining unless necessary.
                     if reserved > memory - reserve and cp.cuda.Device().mem_info[0] < reserve:
                         pool.free_all_blocks()
                         pool_trims += 1
-                        if cp.cuda.Device().mem_info[0] < max(
-                            512 * 2**20, 10 * largest**2 + 8 * largest * width**2
-                        ):
+                        if cp.cuda.Device().mem_info[0] < minimum:
                             yield from drain()
                             atlas.synchronize()
                             for _, stream, _ in lanes:
@@ -264,7 +227,8 @@ def run_gpu(
                     pending_solves.append(None)
             yield from drain()
 
-        result = collect(solve())
+        for stamp, result in zip(stamps, solve(), strict=True):
+            consume(stamp, result)
         atlas.synchronize()
         stats = dict(
             cublas=version,
@@ -275,32 +239,18 @@ def run_gpu(
             gpu_free_bytes=memory,
             planned_overlap_cache_bytes=atlas.cache_bytes,
             fft_grid=atlas.pack.nfft,
-            projected_groups=atlas.projected_groups,
-            gpu_spectrum_groups=atlas.gpu_spectrum_groups,
             projection_workers=workers,
             projection_wait_seconds=projection.wait_seconds,
             projection_worker_seconds=projection.worker_seconds,
-            cached_correlation_planes=atlas.correlation_planes,
-            cached_native_pairs=atlas.native.fill_pairs,
-            cached_native_entries=atlas.native.fill_entries,
-            reused_native_entries=atlas.native.gather_entries,
-            full_selected_entries=atlas.interpolated_entries,
-            native_cache_peak_bytes=atlas.native.peak_bytes,
-            native_cache_arena_bytes=atlas.native.arena_size * 8,
-            assemble_host_seconds=atlas.assemble_host_seconds,
-            gram_host_seconds=atlas.gram_host_seconds,
             gpu_pool_bytes=pool.total_bytes(),
             gpu_pool_peak_bytes=max(pool_peak, pool.total_bytes()),
             gpu_pool_trims=pool_trims,
             gpu_pool_drains=pool_drains,
+            **atlas.stats,
+            **atlas.native.stats,
         )
         if atlas.host:
-            stats.update(
-                host_correlation_workers=atlas.host.workers,
-                host_correlation_planes=atlas.host.used,
-                host_missed_planes=atlas.host.missed,
-                host_fft_gpu_uploads=atlas.host_spectrum_uploads,
-            )
+            stats.update(atlas.host.stats, host_fft_gpu_uploads=atlas.host_spectrum_uploads)
         if atlas.profile:
             stages = Counter()
             for name, a, b in atlas.events:
@@ -311,18 +261,16 @@ def run_gpu(
     cp.fft.config.get_plan_cache().clear()
     cp.cuda.get_current_stream().synchronize()
     pool.free_all_blocks()
-    return result, stats
+    return None, stats
 
 
-def enqueue_download(cp, arrays):
+def enqueue_download(cp, *arrays):
     """Enqueue pinned copies and hold their device allocations until completion."""
     stream = cp.cuda.get_current_stream()
-    host = {
-        k: np.ndarray(a.shape, dtype=a.dtype, buffer=cp.cuda.alloc_pinned_memory(a.nbytes))
-        for k, a in arrays.items()
-    }
-    for key, a in arrays.items():
-        a.get(out=host[key], stream=stream, blocking=False)
+    allocate = cp.cuda.alloc_pinned_memory
+    host = tuple(np.ndarray(a.shape, dtype=a.dtype, buffer=allocate(a.nbytes)) for a in arrays)
+    for a, out in zip(arrays, host, strict=True):
+        a.get(out=out, stream=stream, blocking=False)
     ready = cp.cuda.Event(block=True, disable_timing=True)
     ready.record(stream)
     return host, ready, arrays

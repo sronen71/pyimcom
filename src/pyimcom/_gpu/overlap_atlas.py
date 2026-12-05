@@ -1,14 +1,9 @@
-"""Build and hold PSF overlaps for the GPU coaddition pipeline.
-
-This module owns the overlap assembly stream. It keeps only the correlation
-planes and native-pair tiles needed by future stamps. Solve streams wait on
-the recorded events before using the Gram matrix and target overlaps.
-"""
+"""Assemble PSF overlaps on one stream and keep them until their last stamp."""
 
 import os
 from collections import Counter, deque
 from functools import cache, partial
-from itertools import combinations_with_replacement
+from itertools import chain, combinations_with_replacement
 from pathlib import Path
 from time import perf_counter
 
@@ -22,8 +17,13 @@ from .overlap_cuda import (
     native_table_descriptors,
     overlap_kernels,
 )
-from .overlap_host import HostCorrelationPrep, correlation_indices, native_correlation_windows
-from .regularization import solve_regularization_nodes, solve_single_node
+from .overlap_host import HostCorrelationPrep, correlation_layout, native_correlation_windows
+from .regularization import (
+    single_node_products,
+    solve_regularization_nodes,
+    solve_single_node,
+    weak_regularization,
+)
 
 
 @cache
@@ -42,28 +42,25 @@ def _add_flat_penalty(cp):
 
 def _overlap_cache_plan(stamp_anchors, group_sizes, nfft, table_width):
     """Count references and size the tables whose lifetimes overlap."""
-    group_refs, pair_refs = Counter(), Counter()
-    group_windows, pair_windows = {}, {}
+    refs, windows = Counter(), {}
     for i, anchors in enumerate(stamp_anchors):
-        for a in anchors:
-            group_refs[a] += 1
-            group_windows[a] = group_windows.get(a, (i, i))[0], i
-        for pair in combinations_with_replacement(anchors, 2):
-            pair_refs[pair] += 1
-            pair_windows[pair] = pair_windows.get(pair, (i, i))[0], i
+        # A None second anchor denotes the target cross correlations and the input FFT.
+        pairs = chain(((a, None) for a in anchors), combinations_with_replacement(anchors, 2))
+        for pair in pairs:
+            refs[pair] += 1
+            windows[pair] = windows.get(pair, (i, i))[0], i
     changes = np.zeros(len(stamp_anchors) + 1, dtype=np.int64)
     plane = 8 * table_width**2
     spectrum = 16 * nfft * (nfft // 2 + 1)
-    for a, (first, last) in group_windows.items():
-        size = (spectrum + plane) * group_sizes[a]  # FFTs and input-to-target planes
+    for (a, b), (first, last) in windows.items():
+        na = group_sizes[a]
+        if b is None:
+            size = (spectrum + plane) * na
+        else:
+            size = plane * (na * (na + 1) // 2 if a == b else na * group_sizes[b])
         changes[first] += size
         changes[last + 1] -= size
-    for (a, b), (first, last) in pair_windows.items():
-        na, nb = group_sizes[a], group_sizes[b]
-        size = plane * (na * (na + 1) // 2 if a == b else na * nb)
-        changes[first] += size
-        changes[last + 1] -= size
-    return group_refs, pair_refs, int(changes.cumsum().max())
+    return refs, int(changes.cumsum().max())
 
 
 class OverlapAtlas:
@@ -85,17 +82,23 @@ class OverlapAtlas:
         self.stream = cp.cuda.Stream(non_blocking=True)
         self.groups, self.pairs, self.cross = {}, {}, {}
         self.pending_spectra = {}
-        self.gpu_spectrum_groups = 0
-        self.host_spectrum_uploads = 0
         self.active_key, self.active = None, None
         self.uploads = deque()
-        self.projected_groups = self.correlation_planes = self.interpolated_entries = 0
+        self.stats = dict(
+            projected_groups=0,
+            gpu_spectrum_groups=0,
+            cached_correlation_planes=0,
+            full_selected_entries=0,
+            assemble_host_seconds=0.0,
+            gram_host_seconds=0.0,
+        )
+        self.host_spectrum_uploads = 0
         self.profile = bool(os.environ.get("IMCOM_PROFILE"))
         self.events = []
-        self.assemble_host_seconds = self.gram_host_seconds = 0.0
         self.nc, self.scale = np.int32(ps.PSFOvl.nc), np.float64(ps.PSFGrp.dscale)
         self.c = c
         self.penalty = c * float(kappac[0])
+        self.fp64 = weak_regularization(kappac)
         self.flat_penalty = np.float64(ps.PSFOvl.flat_penalty)
         if self.flat_penalty:
             self.group_exposures = {key: tuple(spec.sources) for key, spec in groups.items()}
@@ -106,7 +109,7 @@ class OverlapAtlas:
             self.solve_many = partial(solve_regularization_nodes, select=build_reduced_T_wrap, **node_options)
         routine_path = Path(ps.__file__).with_name("routine.py")
         self.gram_kernel, self.cached_gram, self.cross_kernel, pair_kernel = overlap_kernels(
-            cp, routine_path, width, self.scale
+            cp, routine_path, width, self.scale, fp64=self.fp64
         )
         self.native = NativePairCache(cp, pair_kernel, self.tiles, (rows for rows, _ in geometry), cache)
         psf_width = ps.PSFGrp.nsamp
@@ -114,16 +117,13 @@ class OverlapAtlas:
         self.pack = PackedOverlapTables(cp, nfft, int(self.nc))
         stamp_anchors = [self.anchors(selected) for selected, _ in geometry]
         self.group_sizes = {k: len(v.sources) for k, v in groups.items()}
-        self.group_refs, self.pair_refs, rolling_bytes = _overlap_cache_plan(
-            stamp_anchors, self.group_sizes, nfft, self.pack.width
-        )
-        self.windows = native_correlation_windows(self.tiles, self.pair_refs, int(self.nc), self.scale)
-        self.full_window = (0, self.pack.width, 0, self.pack.width)
+        self.refs, rolling_bytes = _overlap_cache_plan(stamp_anchors, self.group_sizes, nfft, self.pack.width)
+        pairs = (key for key in self.refs if key[1] is not None)
+        self.windows = native_correlation_windows(self.tiles, pairs, int(self.nc), self.scale)
         self.cache_bytes = (
             rolling_bytes + 8 * self.native.arena_size + sum(20 * len(xy) for xy, _, _ in self.tiles.values())
         )
-        # PyImcom retains only the target spectrum. Recover its original
-        # sampled support before padding to the smaller correlation grid.
+        # Recover the target support before padding to the smaller FFT grid.
         target_psf = irfft2(target, s=(ps.PSFGrp.nfft,) * 2)[:psf_width, :psf_width]
         spectrum = rfft2(target_psf, s=(nfft, nfft))
         with self.stream:
@@ -155,22 +155,20 @@ class OverlapAtlas:
             else:
                 self.groups[key] = self._upload(spectrum)
                 self.host_spectrum_uploads += 1
-            self.gpu_spectrum_groups += 1
+            self.stats["gpu_spectrum_groups"] += 1
         return self.groups[key]
 
     def _new_tables(self, planes, key):
         if self.host:
             values = self.host.take(key)
             if values is not None:
-                self.correlation_planes += len(values)
+                self.stats["cached_correlation_planes"] += len(values)
                 return self._upload(values)
         a = self.spectrum(key[0])
         b = self.target if key[1] is None else self.spectrum(key[1])
-        pairs = correlation_indices(self.group_sizes, key)
-        window = self.windows.get(key, self.full_window)
-        y0, y1, x0, x1 = window
+        pairs, window, shape = correlation_layout(self.group_sizes, self.windows, key, self.pack.width)
         a_stride = a.strides[0]
-        tables = self.cp.empty((len(pairs), y1 - y0, x1 - x0), dtype=self.cp.uint64)
+        tables = self.cp.empty(shape, dtype=self.cp.uint64)
         a0, b0, dest = a.data.ptr, b.data.ptr, tables.data.ptr
         plane_stride = tables.strides[0]
         for k, (i, j) in enumerate(pairs):
@@ -181,12 +179,11 @@ class OverlapAtlas:
         if self.active_key == anchors:
             return self.active
         cp = self.cp
-        # Consume projections in first-use order. A group whose tables all
-        # arrive from the CPU never needs a spectrum in device memory.
+        # Only groups with missing host tables need spectra in device memory.
         for a in anchors:
             if a not in self.groups and a not in self.pending_spectra:
                 self.pending_spectra[a] = self.host.group(a) if self.host else (self.projection.get(a), None)
-                self.projected_groups += 1
+                self.stats["projected_groups"] += 1
         if self.host:
             self.host.advance()
         ends = np.r_[0, np.cumsum([self.group_sizes[a] for a in anchors])]
@@ -216,10 +213,9 @@ class OverlapAtlas:
                         self.group_sizes[a], self.group_sizes[b], 2
                     )
         self.pack(planes)
-        self.correlation_planes += len(planes)
+        self.stats["cached_correlation_planes"] += len(planes)
         if self.flat_penalty:
-            # Stock PSFOvl normalizes by the full projected group sizes, not
-            # by the number of exposures with pixels selected for this stamp.
+            # Stock PSFOvl uses full projected group sizes, even for selected rows.
             sizes = np.diff(ends)
             counts = np.repeat(sizes, sizes)
             exposure = np.fromiter(
@@ -265,60 +261,52 @@ class OverlapAtlas:
             kernel((tiles, tiles), (32, 8), args + gathered)
             if self.flat_penalty:
                 _add_flat_penalty(cp)(g, *self.flat_terms, nn, ng, self.flat_penalty, gram)
-            self.gram_host_seconds += perf_counter() - start_gram
-            self.interpolated_entries += n * (n + 1) // 2
+            self.stats["gram_host_seconds"] += perf_counter() - start_gram
+            self.stats["full_selected_entries"] += n * (n + 1) // 2
             end_gram = self.stream.record()
             coords = xy / self.scale, target_xy / self.scale
             m, shape = len(target_xy), None if columns is None else columns.shape
             rhs = self.cross_kernel(cross, *coords, g, s, nn, nc, size=n * m, shape=shape).reshape(m, n)
             for a in anchors:
-                self.group_refs[a] -= 1
-                if not self.group_refs[a]:
+                self.refs[a, None] -= 1
+                if not self.refs[a, None]:
                     self.groups.pop(a, None)
                     self.pending_spectra.pop(a, None)
                     del self.cross[a]
             for pair in combinations_with_replacement(anchors, 2):
-                self.pair_refs[pair] -= 1
-                if not self.pair_refs[pair]:
+                self.refs[pair] -= 1
+                if not self.refs[pair]:
                     del self.pairs[pair]
             ready = self.stream.record()
         if self.profile:
             self.events.append(("tables", start_cuda, end_tables))
             self.events.append(("native_gram", end_tables, end_gram))
             self.events.append(("rhs", end_gram, ready))
-        self.assemble_host_seconds += perf_counter() - start
+        self.stats["assemble_host_seconds"] += perf_counter() - start
         return gram, rhs, ready, end_gram
 
     def weights(self, prepared, *, solver):
         """Consume overlaps on a solve stream and return explicit weights."""
         cp = self.cp
         gram, rhs, ready, gram_ready = prepared
-        cp.cuda.get_current_stream().wait_event(gram_ready)
-        e = cp.cuda.get_current_stream().record() if self.profile else None
+        if not len(rhs):
+            empty = cp.empty(0, dtype=cp.float32)
+            return cp.empty_like(rhs, dtype=cp.float32), empty, empty, empty
+        stream = cp.cuda.get_current_stream()
+        stream.wait_event(gram_ready)
+        e = stream.record() if self.profile else None
         if self.solve_many is not None:
-            cp.cuda.get_current_stream().wait_event(ready)
-            if not len(rhs):
-                return (cp.zeros_like(rhs, dtype=cp.float32),) + tuple(
-                    cp.empty(0, dtype=cp.float32) for _ in range(3)
-                )
-            values, _ = self.solve_many(solver, gram, rhs.T)
-            if self.profile:
-                self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
-            return values
-        options = dict(overwrite_overlap=True, targets_ready=ready)
-        w, info = solve_single_node(solver, gram, rhs.T, self.penalty, **options)
-        if self.profile:
-            self.events.append(("solve", e, cp.cuda.get_current_stream().record()))
-        if info.used_mode_basis:
-            noise, dot = solver.weight_diagnostics
+            stream.wait_event(ready)
+            result, _ = self.solve_many(solver, gram, rhs.T)
         else:
-            noise, dot = cp.sum(w * w, axis=0), cp.sum(w * rhs.T, axis=0)
-        return (
-            w.T.astype(cp.float32, order="C", copy=False),
-            (1 - (dot + self.penalty * noise) / self.c).astype(cp.float32),
-            noise.astype(cp.float32),
-            cp.full(len(rhs), self.penalty, dtype=cp.float32),
-        )
+            result = solve_single_node(
+                solver, gram, rhs.T, self.penalty, overwrite_overlap=True, targets_ready=ready
+            )
+        if self.profile:
+            self.events.append(("solve", e, stream.record()))
+        if self.solve_many:
+            return result
+        return single_node_products(solver, result, rhs.T, self.penalty, self.c, fp64_weights=self.fp64)
 
     def synchronize(self):
         self.stream.synchronize()

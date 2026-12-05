@@ -4,7 +4,7 @@ from functools import cache
 
 import numpy as np
 
-from .kernel_source import raw_kernels
+from .kernel_source import TILE_TRANSPOSE, raw_kernels
 
 _REFLECTION_TRANSFORM = r"""
 extern "C" __global__ void mode_reflection(const double* input,const double* matrix,
@@ -221,7 +221,7 @@ def panel_kernels(cp):
     """Pack inverse-panel inputs and mirror the completed Cholesky panels."""
     return raw_kernels(
         cp,
-        "",
+        TILE_TRANSPOSE,
         r"""
 extern "C" __global__ void imcom_panel_inputs(const float* factor,float* lower,float* inverse,
         unsigned long long* pointers,int n,int side,int count) {
@@ -240,20 +240,9 @@ extern "C" __global__ void imcom_panel_inputs(const float* factor,float* lower,f
 
 extern "C" __global__ void imcom_mirror_panel(float* f,int n,int col,int w) {
     if(blockIdx.y<blockIdx.x) return;
-    const int tx=threadIdx.x, ty=threadIdx.y;
-    const int p=col+blockIdx.y*32, q=col+blockIdx.x*32;
-    __shared__ float tile[32][33];
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        const int i=q+ty+k, j=p+tx;
-        if(j<n && i<col+w && i<j) tile[ty+k][tx]=f[(long)i*n+j];
-    }
-    __syncthreads();
-    #pragma unroll
-    for(int k=0;k<32;k+=8) {
-        const int i=p+ty+k, j=q+tx;
-        if(i<n && j<col+w && i>j) f[(long)i*n+j]=tile[tx][ty+k];
-    }
+    const int row0=col+blockIdx.x*32,col0=col+blockIdx.y*32;
+    LOAD_TILE(float, "unroll", if(j<n && i<col+w && i<j) TILE_VALUE=f[(long)i*n+j];)
+    STORE_TRANSPOSE(if(i<n && j<col+w && i>j) f[(long)i*n+j]=TRANSPOSE_VALUE;)
 }
 """,
     )
@@ -365,14 +354,10 @@ extern "C" __global__ void imcom_combine_digits(const int* a,const int* ea,const
 
 
 class PackedResidual:
-    """Reuse the signed fixed-point overlap across refinement steps.
+    """Reuse six signed int8 overlap digits per value to propose FP32 corrections.
 
-    Each row and weight column is scaled by a power of two and split into
-    six signed radix-256 digits. Each retained diagonal uses an exact
-    signed-int8 dot product with a signed-int32 accumulator. Recombination
-    into the residual is in FP64 before rounding to the FP32 solve dtype.
-    Rounded digits and omitted lower products only propose corrections.
-    The final weights are checked using the original FP64 overlap.
+    Dot products accumulate exactly in int32 and recombine in FP64. The
+    solver certifies the final weights against the original FP64 overlap.
     """
 
     @staticmethod
@@ -388,11 +373,13 @@ class PackedResidual:
         blas.setStream(self.handle, cp.cuda.get_current_stream().ptr)
         self._pack, self._pack_coeff, self._combine = _integer_kernels(cp)
         columns = (max_modes + 3) // 4 * 4
-        self.b = cp.empty((columns, _INT_LEVELS * p), dtype=cp.int8)
-        self.eb = cp.empty(columns, dtype=cp.int32)
+
+        def buffers(rows):
+            return cp.empty((rows, _INT_LEVELS * p), dtype=cp.int8), cp.empty(rows, dtype=cp.int32)
+
+        self.b, self.eb = buffers(columns)
         self.partials = cp.empty((_INT_LEVELS, columns, p), dtype=cp.int32)
-        self.a = cp.empty((p, _INT_LEVELS * p), dtype=cp.int8)
-        self.ea = cp.empty(p, dtype=cp.int32)
+        self.a, self.ea = buffers(p)
         self.factor = cp.empty((n, n), dtype=cp.float32)
         self._pack_rows(self._pack, matrix, self.a, self.ea, n, p, self.factor)
 

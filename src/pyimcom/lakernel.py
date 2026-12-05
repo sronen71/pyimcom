@@ -397,21 +397,12 @@ class CholKernel(_LAKernel):
 class GPUCholKernel(_LAKernel):
     """Explicit CUDA Cholesky weights for features that need stock matrices."""
 
-    def __call__(self):
-        """Solve the stock systems without changing their model or target grid."""
-        if self.n == 0:
-            return super().__call__()
+    def _solve(self):
         from ._gpu.driver import solve_stock_stamp
 
-        shape = (self.n_out, self.n2f, self.n2f)
-        self.outst.T = np.empty((self.n_out, self.m, self.n), dtype=np.float32)
-        self.UC_ = np.empty((self.n_out, self.m), dtype=np.float32)
-        self.Sigma_ = np.empty_like(self.UC_)
-        self.kappa_ = np.empty_like(self.UC_)
         solve_stock_stamp(self)
-        self.outst.UC = self.UC_.reshape(shape)
-        self.outst.Sigma = self.Sigma_.reshape(shape)
-        self.outst.kappa = self.kappa_.reshape(shape)
+
+    _call_single_kappa = _call_multi_kappa = _solve
 
 
 @njit

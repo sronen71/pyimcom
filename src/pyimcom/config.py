@@ -967,7 +967,7 @@ class Config:
         self._get_attrs_wrapper(
             "AMPPEN = input('AMPPEN (float float) [default: (0.0, 0.0)]: ')"
             "\n"
-            "self.amp_penalty = map(float, AMPPEN.split(' ')) if AMPPEN else (0.0, 0.0)"
+            "self.amp_penalty = tuple(map(float, AMPPEN.split())) if AMPPEN else (0.0, 0.0)"
         )
 
         print(

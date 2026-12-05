@@ -1613,6 +1613,8 @@ class Block:
         if hasattr(cfg, "psf_interp") and cfg.psf_interp.upper() == "G4460":
             print("Setting PSF interpolation to use G4460.")
             PSFInterpolator.set_G4460()
+        else:
+            PSFInterpolator.unset_G4460()
         PSFGrp.setup(
             npixpsf=cfg.npixpsf, oversamp=cfg.inpsf_oversamp, dtheta=cfg.dtheta, psfsplit=bool(cfg.psfsplit)
         )
@@ -2015,25 +2017,15 @@ class Block:
     def _accumulate_outstamp(self, outst):
         """Blend completed CPU or GPU products into the stock host maps."""
         j_st, i_st = outst.j_st, outst.i_st
-        bottom = (j_st - 1) * self.cfg.n2
-        top = j_st * self.cfg.n2 + self.cfg.fade_kernel * 2
-        left = (i_st - 1) * self.cfg.n2
-        right = i_st * self.cfg.n2 + self.cfg.fade_kernel * 2
-
-        self.out_map[:, :, bottom:top, left:right] += outst.outimage
-        self.T_weightmap[:, :, j_st - 1, i_st - 1] = outst.Tsum_stamp  # weight computations
-
-        outmaps = self.cfg.outmaps  # shortcut
-        if "U" in outmaps:
-            self.UC_map[:, bottom:top, left:right] += outst.UC  # fidelity map
-        if "S" in outmaps:
-            self.Sigma_map[:, bottom:top, left:right] += outst.Sigma  # noise map
-        if "K" in outmaps:
-            self.kappa_map[:, bottom:top, left:right] += outst.kappa  # kappa map
-        if "T" in outmaps:
-            self.Tsum_map[:, bottom:top, left:right] += outst.Tsum_inpix  # total weight
-        if "N" in outmaps:
-            self.Neff_map[:, bottom:top, left:right] += outst.Neff  # effective coverage
+        n2, taper = self.cfg.n2, 2 * self.cfg.fade_kernel
+        area = tuple(slice((i - 1) * n2, i * n2 + taper) for i in (j_st, i_st))
+        self.out_map[..., *area] += outst.outimage
+        self.T_weightmap[..., j_st - 1, i_st - 1] = outst.Tsum_stamp
+        for key, field in zip("USKTN", ("UC", "Sigma", "kappa", "Tsum", "Neff"), strict=True):
+            if key in self.cfg.outmaps:
+                getattr(self, field + "_map")[..., *area] += getattr(
+                    outst, "Tsum_inpix" if key == "T" else field
+                )
 
     def coadd_output_stamps(self, sim_mode: bool = False, visualize: bool = False) -> None:
         """

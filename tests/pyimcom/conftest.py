@@ -29,12 +29,21 @@ from .test_pyimcom import cdec, cra, degree, make_simple_wcs, myCfg_format, nsid
 @pytest.fixture(scope="session")
 def cuda():
     """Return CuPy for tests that explicitly require a CUDA device."""
-    cp = pytest.importorskip("cupy")
+
+    def unavailable(reason):
+        if os.environ.get("PYIMCOM_REQUIRE_CUDA") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+
+    try:
+        import cupy as cp
+    except ImportError as exc:
+        unavailable(f"CuPy unavailable: {exc}")
     try:
         if cp.cuda.runtime.getDeviceCount() == 0:
-            pytest.skip("no CUDA device")
-    except cp.cuda.runtime.CUDARuntimeError:
-        pytest.skip("CUDA runtime unavailable")
+            unavailable("no CUDA device")
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        unavailable(f"CUDA runtime unavailable: {exc}")
     return cp
 
 
